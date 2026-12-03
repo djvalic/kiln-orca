@@ -5,6 +5,7 @@ usage: python3 test_kiln_ifs_map.py [PRINTER_URL]
 With PRINTER_URL (e.g. http://<printer-ip>) the printer's live slots are
 also read (read-only query) and a sample file is mapped against them.
 """
+import json
 import os
 import sys
 import tempfile
@@ -40,15 +41,25 @@ SLOTS = {1: ("PETG", (250, 250, 250)), 2: ("PLA", (0, 255, 0)),
 PRESENT = {1, 3, 4}
 
 
-def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None):
+NO_EXTRAS = {"mesh": None, "timelapse": None}
+
+
+def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
+        review=None, extras=NO_EXTRAS):
     def q(url, timeout):
         if fail:
             raise fail
         return slots, present
+
+    def qa(url, timeout):
+        if fail:
+            raise fail
+        return afc
     fd, p = tempfile.mkstemp(suffix=".gcode")
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q)
+    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review,
+                        lambda url, timeout: extras)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -62,6 +73,22 @@ check("family", k.family("PLA-CF") == "PLA" and k.family("SILK") == "PLA")
 check("rank", [k.material_rank("PLA", x) for x in ("PLA", "PLA-CF", "", "PETG")]
       == [0, 1, 2, 3])
 
+# colour over exact material within a family (AD5X-2: red PLA+, black PLA)
+RED, DARKRED, BLACK = (255, 0, 0), (212, 24, 28), (0, 0, 0)
+fil = {1: ("PLA", RED)}
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("close colour, same family beats far colour, exact", pick[1][0] == 1, pick)
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", (230, 10, 10))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both close: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PLA+", BLACK), 4: ("PLA", (255, 255, 255))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both far: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PETG", RED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("other material never wins on colour", pick[1][0] == 4, pick)
+
 ok, msg, out = run(GCODE, {"printer_url": "http://p"})
 check("maps by material and colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out
       and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out, msg + "\n" + out)
@@ -72,7 +99,7 @@ fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(out)
 k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
-          lambda u, t: (SLOTS, PRESENT))
+          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
 again = open(p).read()
 os.unlink(p)
 check("second run: one block", again.count(k.MARK + " start") == 1
@@ -97,6 +124,11 @@ check("offline: unchanged", ok and out == GCODE, msg)
 ok, msg, out = run(GCODE, {"printer_url": "http://p", "if_offline": "error"},
                    fail=OSError("down"))
 check("offline error: stops", not ok, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=RuntimeError('Plugin attempted audited operation "urllib.Request" '
+                                     "without permission: audit permission required"))
+check("permission prompt: export stops, file unchanged",
+      not ok and "export again" in msg and out == GCODE, msg)
 ok, msg, out = run(GCODE, {})
 check("no url: unchanged", ok and out == GCODE, msg)
 
@@ -104,6 +136,405 @@ check("no url: unchanged", ok and out == GCODE, msg)
 ok, msg, out = run(GCODE, {"printer_url": "http://p"},
                    slots={s: ("", c) for s, (t, c) in SLOTS.items()})
 check("untyped slots: by colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
+
+# tools above T3 without AFC (Kiln's IFS knows T0-T3 only: a T4 failed a
+# print with "IFS_SWAP CHANNEL=5" on AD5X-2): moved onto free numbers
+G6 = """; HEADER_BLOCK_START
+; HEADER_BLOCK_END
+PRINT_START BED=60 EXTRUDER=220 TOOL=4
+T4
+G1 X10
+T0
+G1 X20
+T4 ; back
+; filament used [mm] = 10.0, 0.00, 0.00, 0.00, 55.5, 0.00
+; filament_type = PLA;PLA;PLA;PLA;PETG;PLA
+; filament_colour = #FF0000;#00FF00;#0000FF;#000000;#FFFFFF;#FFFF00
+; nozzle_temperature = 220,220,220,220,240,220
+; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2
+"""
+ok, msg, out = run(G6, {"printer_url": "http://p"})
+check("T4 renumbered to free T1 and mapped",
+      ok and not any(l.startswith("T4") or "TOOL=4" in l
+                     for l in out.splitlines()) and "\nT1\n" in out
+      and "T1 ; back" in out and "TOOL=1" in out
+      and "IFS_MAP_TOOL TOOL=1 SLOT=1" in out and "T4->T1" in msg,
+      msg + "\n" + out)
+check("renumber swaps per-filament lists",
+      "; filament_type = PLA;PETG;PLA;PLA;PLA;PLA" in out
+      and "; filament_colour = #FF0000;#FFFFFF;#0000FF" in out
+      and "; filament used [mm] = 10.0, 55.5, 0.00, 0.00, 0.00, 0.00" in out
+      and "; nozzle_temperature = 220,240,220" in out, out)
+check("renumber leaves other lists alone",
+      "; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2" in out, out)
+fd, p = tempfile.mkstemp(suffix=".gcode")
+with os.fdopen(fd, "w") as f:
+    f.write(out)
+k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
+          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
+again = open(p).read()
+os.unlink(p)
+check("renumbered file: second run changes no tool", again.count("\nT1\n") == 1
+      and again.count(k.MARK + " start") == 1 and "renumbered" not in again,
+      again)
+g5 = G6.replace("T0\n", "T0\nT1\nT2\nT3\n")
+ok, msg, out = run(g5, {"printer_url": "http://p"})
+check("five tools without AFC: export stops", not ok and "5 tools" in msg
+      and out == g5, msg)
+seen = {}
+ok, msg, out = run(G6, {"printer_url": "http://p", "review": "on"},
+                   review=lambda job, refresh: (seen.update(job=job),
+                                                ("apply", {"selection": {}}))[1])
+check("T4 file opens the review window", "job" in seen, msg)
+ok, msg, out = run(G6, {"printer_url": "http://p"},
+                   review=lambda job, refresh: ("skip", {}))
+check("review skip still writes the renumbered file",
+      ok and "\nT1\n" in out and "renumbered" in msg, msg + "\n" + out)
+
+# --- AFC on the printer ---------------------------------------------------
+# Moonraker answers as KILN_AFC on AD5X-2 does (AFC_lane objects, IFS unit)
+def afc_get(lanes, multi=True, extra=("AFC_hub IFS", "AFC_extruder extruder")):
+    objs = ["AFC", "ifs"] + list(extra) + [f"AFC_lane {n}" for n in lanes]
+
+    def get(url, timeout):
+        if url.endswith("/list"):
+            return {"objects": objs}
+        if url.endswith("query?AFC"):
+            return {"status": {"AFC": {"lanes": list(lanes),
+                                       "multiple_tool_mapping": multi}}}
+        q = url.split("query?", 1)[1]
+        names = [k.urllib.parse.unquote(x) for x in q.split("&")]
+        return {"status": {n: lanes[n.split(" ", 1)[1]] for n in names}}
+    return get
+
+
+def lane(n, mat, color, load=True, maps=(), unit="IFS"):
+    return {"lane": n, "unit": unit, "material": mat, "color": color,
+            "load": load, "tool_loaded": False, "map": list(maps)}
+
+
+LANES = {"lane1": lane(1, "PETG", "#FAFAFA", maps=["T0"]),
+         "lane2": lane(2, "PLA", "#00FF00", load=False, maps=["T1"]),
+         "lane3": lane(3, "PLA", "#E60A0A", maps=["T2"]),
+         "lane4": lane(4, "PLA", "#000000", maps=["T3"]),
+         "lane5": lane(1, "PLA", "#FF0000", maps=[], unit="Turtle_1")}
+afc = k.query_afc("http://p", 1, afc_get(LANES))
+check("afc query: lanes, present, IFS slots",
+      afc["lanes"] == list(LANES) and afc["present"] == {"lane1", "lane3", "lane4", "lane5"}
+      and afc["ifs"] == {"lane1": 1, "lane2": 2, "lane3": 3, "lane4": 4}
+      and afc["maps"]["lane1"] == ["T0"] and afc["multi"], afc)
+check("afc query: no AFC object -> None",
+      k.query_afc("http://p", 1, lambda u, t: {"objects": ["ifs", "ifs_materials"]}) is None)
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc)
+# T0 red PLA: lane3 (IFS) and lane5 (Box Turtle) both red PLA; lane5 is
+# exact red, so it wins on colour
+check("afc: SET_MAP per tool, no IFS line for a non-IFS lane",
+      ok and "SET_MAP LANE=lane5 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0" not in out
+      and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("afc: IFS line before its SET_MAP",
+      out.index("IFS_MAP_TOOL TOOL=2") < out.index("SET_MAP LANE=lane1"), out)
+
+# empty lane never chosen; two tools on one lane need multiple mapping
+g2 = GCODE.replace("PLA;PLA;PETG;PLA", "PLA;PLA;PLA;PLA").replace(
+    "#FF0000;#00FF00;#FFFFFF", "#000000;#00FF00;#000000")
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=afc)
+check("afc: two tools share a lane (multiple mapping on)",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "SET_MAP LANE=lane4 MAP=T2" in out, out)
+single = dict(afc, multi=False)
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single)
+check("afc: shared lane without multiple mapping stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+
+# a tool AFC doesn't have yet (T5)
+g5 = (GCODE.replace("T2\n", "T5\n")
+      .replace("120.5, 0.00, 33.1, 0.00", "120.5, 0, 0, 0, 0, 9")
+      .replace("PLA;PLA;PETG;PLA", "PLA;PLA;PETG;PLA;PLA;PETG")
+      .replace("#000000\n", "#000000;#000000;#FFFFFF\n"))
+ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=afc)
+check("afc: new tool -> AFC_ADD_MAPPING, no IFS line for T5",
+      ok and "AFC_ADD_MAPPING LANE=lane1 MAPPING=T5" in out
+      and "IFS_MAP_TOOL TOOL=5" not in out, msg + "\n" + out)
+ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=single)
+check("afc: new tool without multiple mapping stops", not ok and "T5" in msg, msg)
+
+# material on no lane
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc)
+check("afc: mismatch stops", not ok and "ABS" in msg and "AFC lanes" in msg, msg)
+
+# use_afc never: the IFS path even with AFC
+ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "never"}, afc=afc)
+check("use_afc never: IFS slots", ok and "SET_MAP" not in out
+      and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
+
+
+# review window: the job it gets, and what each answer does
+seen = {}
+
+
+def answer(action, sel=None, opts=None):
+    def review(job, refresh):
+        seen["job"], seen["refresh"] = job, refresh
+        if action == "cancel":
+            return action, sel
+        return action, {"selection": sel, "options": opts or {}}
+    return review
+
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane4", "2": "lane1"}))
+job = seen["job"]
+check("review: job has tools, lanes, auto picks",
+      [f["tool"] for f in job["filaments"]] == [0, 2]
+      and [l["id"] for l in job["lanes"]] == list(LANES)
+      and job["picks"] == {"0": "lane5", "2": "lane1"}
+      and job["source"] == "AFC lanes" and job["multi"]
+      and not next(l for l in job["lanes"] if l["id"] == "lane2")["loaded"]
+      and job["known"] == ["T0", "T1", "T2", "T3"], job)
+check("review: fit = material rank + colour far",
+      job["fit"]["0"]["lane4"] == [0, True] and job["fit"]["0"]["lane1"][0] == 3
+      and job["fit"]["0"]["lane5"] == [0, False], job["fit"])
+check("review: apply writes the hand picks",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out
+      and "(picked by hand)" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("review: refresh re-reads the printer",
+      seen["refresh"]()["picks"] == {"0": "lane5", "2": "lane1"})
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("skip"))
+check("review: skip leaves the file unchanged", ok and k.MARK not in out, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("cancel", "closed"))
+check("review: cancel stops the export", not ok and msg == "closed"
+      and k.MARK not in out, msg)
+# a material on no lane: no automatic map, but the user may pick one
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane3", "2": "lane1"}))
+check("review: hand-picked material mismatch is allowed",
+      ok and "SET_MAP LANE=lane3 MAP=T0" in out and "(material differs)" in out,
+      msg + "\n" + out)
+check("review: no auto pick for a material on no lane -> closest shown",
+      seen["job"]["picks"]["2"] is not None, seen["job"]["picks"])
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single,
+                   review=answer("apply", {"0": "lane4", "2": "lane4"}))
+check("review: shared lane without multiple mapping still stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=answer("apply", {"0": "4", "2": "1"}))
+check("review: IFS slots picked by hand",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out
+      and seen["job"]["source"] == "IFS slots" and seen["job"]["known"] is None
+      and [l["label"] for l in seen["job"]["lanes"]][0] == "Slot 1", msg + "\n" + out)
+
+# bed mesh and timelapse boxes
+GOPT = GCODE.replace("PRINT_START BED=60 EXTRUDER=220 TOOL=0",
+                     "PRINT_START BED=60 EXTRUDER=220 TOOL=0 ; start").replace(
+    "G1 X10 Y10\n", ";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10\n;LAYER_CHANGE\n;Z:0.4\n")
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": True},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "timelapse": True}))
+check("options: offered with the printer's defaults",
+      seen["job"]["options"] == {"level": {"value": True, "printer": 1},
+                                 "timelapse": {"value": False, "enabled": True}},
+      seen["job"]["options"])
+check("options: LEVEL=0 on PRINT_START, a frame per layer",
+      ok and "PRINT_START BED=60 EXTRUDER=220 TOOL=0 LEVEL=0 ; start" in out
+      and out.count("TIMELAPSE_TAKE_FRAME") == 2
+      and ";LAYER_CHANGE\nTIMELAPSE_TAKE_FRAME\n" in out
+      and "bed mesh off, timelapse on" in msg, msg + "\n" + out)
+ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
+                    extras={"mesh": 1, "timelapse": True},
+                    review=answer("skip", None, {"level": True,
+                                                 "timelapse": False}))
+check("options: file's own LEVEL= and frames are the defaults",
+      seen["job"]["options"]["level"]["value"] is False
+      and seen["job"]["options"]["timelapse"]["value"] is True,
+      seen["job"]["options"])
+check("options: skip still writes them (LEVEL=1, frames removed)",
+      ok and "LEVEL=1 ; start" in out2 and "TIMELAPSE_TAKE_FRAME" not in out2
+      and "SET_MAP" not in out2 and "timelapse off" in msg, msg + "\n" + out2)
+ok, msg, out = run(GOPT, {"printer_url": "http://p", "timelapse": True},
+                   afc=afc, extras={"mesh": 0, "timelapse": False},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"}))
+check("options: last timelapse choice remembered, printer setting shown",
+      seen["job"]["options"]["timelapse"] == {"value": True, "enabled": False}
+      and seen["job"]["options"]["level"]["value"] is False
+      and "TIMELAPSE_TAKE_FRAME" not in out and "LEVEL=" not in out,
+      (seen["job"]["options"], out))
+ok, msg, out = run(GCODE.replace("PRINT_START", "START_PRINT"),
+                   {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "timelapse": True}))
+check("options: no PRINT_START line / no timelapse plugin -> no boxes,"
+      " answers ignored", seen["job"]["options"] == {}
+      and "LEVEL=" not in out and "TIMELAPSE" not in out, (seen["job"], out))
+
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "adaptive": False}))
+check("options: mesh area offered with the printer's adaptive_mesh",
+      seen["job"]["options"]["adaptive"] == {"value": True, "printer": 1},
+      seen["job"]["options"])
+check("options: full bed -> LEVEL=1 ADAPTIVE=0",
+      ok and "TOOL=0 LEVEL=1 ADAPTIVE=0 ; start" in out
+      and "bed mesh full bed" in msg, msg + "\n" + out)
+ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
+                    extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                    review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                  {"level": True, "adaptive": True}))
+check("options: file's ADAPTIVE= is the default, replaced in place",
+      seen["job"]["options"]["adaptive"]["value"] is False
+      and "LEVEL=1 ADAPTIVE=1 ; start" in out2 and out2.count("ADAPTIVE=") == 1
+      and "bed mesh adaptive" in msg, msg + "\n" + out2)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "adaptive": False}))
+check("options: mesh off -> ADAPTIVE= left out",
+      ok and "LEVEL=0 ; start" in out and "ADAPTIVE=" not in out
+      and "bed mesh off" in msg, msg + "\n" + out)
+
+
+def extras_get(status, settings=None):
+    def get(url, timeout):
+        if url.endswith("/machine/timelapse/settings"):
+            if settings is None:
+                raise OSError("404")
+            return settings
+        return {"status": status}
+    return get
+
+
+check("extras: mesh and timelapse enabled",
+      k.query_extras("http://p", 1, extras_get(
+          {"gcode_macro PRINT_START": {"mesh_every_print": 0,
+                                       "adaptive_mesh": 0},
+           "gcode_macro TIMELAPSE_TAKE_FRAME": {"enable": False}},
+          {"enabled": True})) == {"mesh": 0, "adaptive": 0,
+                                  "timelapse": True})
+check("extras: no macros -> nothing offered",
+      k.query_extras("http://p", 1, extras_get({}))
+      == {"mesh": None, "adaptive": None, "timelapse": None})
+
+
+def height(n, opts):
+    return k.window_height({"filaments": [None] * n, "options": opts})
+
+
+both = {"level": {}, "timelapse": {}}
+check("window: grows with tools and option lines, capped",
+      height(1, {}) < height(2, {}) < height(2, both) < height(3, both)
+      and height(2, both) >= 620 and height(12, both) == 900,
+      [height(1, {}), height(2, both), height(12, both)])
+
+# one network grant for the whole printer: OrcaSlicer's audit hook sees
+# the bare scheme://host first
+audited = []
+sys.addaudithook(lambda ev, args: audited.append(args[0])
+                 if ev == "urllib.Request" else None)
+run(GCODE, {"printer_url": "http://p:7125/"})
+k.request_host_access("http://[fe80::1]:80/x")
+check("host grant asked for scheme://host only",
+      audited[:2] == ["http://p", "http://[fe80::1]"], audited)
+
+# gcode_details: thumbnail, time, grams
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+det = k.gcode_details([
+    "; thumbnail begin 2x2 80\n", "; " + png + "\n", "; thumbnail end\n",
+    "; thumbnail begin 4x4 80\n", "; " + png + "XX\n", "; thumbnail end\n",
+    "; estimated printing time (normal mode) = 16m 40s\n",
+    "; filament used [g] = 1.5, 0.00, 3.8\n",
+    "; total filament used [g] = 5.3\n"])
+check("details: largest thumbnail, time, grams",
+      det["thumbnail"].endswith(png + "XX") and det["time"] == "16m 40s"
+      and det["total"] == 5.3 and det["grams"][2] == 3.8, det)
+
+# review_dialog with a stand-in for OrcaSlicer's window API
+import threading as _th  # noqa: E402
+
+
+class FakeWin:
+    def __init__(self, on_message, on_close, script):
+        self.on_message, self.on_close = on_message, on_close
+        self.posts, self.open, self.script = [], True, list(script)
+        _th.Thread(target=self.drive, daemon=True).start()
+
+    def drive(self):
+        import time as _t
+        for m in self.script:
+            _t.sleep(0.05)
+            if m == "close":
+                self.open = False
+                self.on_close()
+            else:
+                self.on_message(m)
+
+    def post(self, m):
+        self.posts.append(m)
+
+    def is_open(self):
+        return self.open
+
+    def close(self):
+        self.open = False
+
+
+class FakeUI:
+    WINDOW_MODAL = 1
+
+    def __init__(self, script):
+        self.script, self.win = script, None
+
+    def create_window(self, html, title, width, height, style, on_message,
+                      on_close):
+        assert "window.orca.postMessage" in html
+        self.win = FakeWin(on_message, on_close, self.script)
+        return self.win
+
+
+job0 = {"filaments": [{"tool": 0}], "picks": {"0": "lane1"}}
+ui = FakeUI([{"action": "ready"}, {"action": "heartbeat"},
+             {"action": "refresh"},
+             {"action": "apply", "selection": {"0": "lane3"}}])
+res = k.review_dialog(ui, job0, lambda: dict(job0, picks={"0": "lane9"}))
+check("dialog: ready -> job, refresh -> new job, apply -> selection",
+      res == ("apply", {"selection": {"0": "lane3"}, "options": {}})
+      and ui.win.posts[0]["job"] is job0
+      and ui.win.posts[1]["job"]["picks"] == {"0": "lane9"}
+      and not ui.win.open, (res, ui.win.posts))
+ui = FakeUI([{"action": "ready"}, "close"])
+check("dialog: closing the window cancels",
+      k.review_dialog(ui, job0, None)[0] == "cancel")
+ui = FakeUI([{"action": "ready"}, {"action": "refresh"}, {"action": "skip"}])
+
+
+def broken():
+    raise OSError("timed out")
+
+
+res = k.review_dialog(ui, job0, broken)
+check("dialog: refresh error shown, skip works",
+      res == ("skip", {"selection": None, "options": {}})
+      and ui.win.posts[1]["kind"] == "error", ui.win.posts)
+off = []
+ui = FakeUI([{"action": "ready"},
+             {"action": "skip", "review_off": True,
+              "options": {"timelapse": True, "level": False}}])
+res = k.review_dialog(ui, job0, None, save=off.append)
+check("dialog: \"don't show again\" and the timelapse choice are saved",
+      res[0] == "skip" and res[1]["options"]["level"] is False
+      and off == [{"review": "off", "timelapse": True}], (res, off))
+ui = FakeUI([{"action": "ready"}, {"action": "cancel", "review_off": True}])
+off = []
+k.review_dialog(ui, job0, None, save=off.append)
+check("dialog: cancel saves nothing", off == [])
+ui = FakeUI([])
+check("dialog: a window that never answers is given up",
+      k.review_dialog(ui, job0, None, stall=0.3)[0] == "cancel")
 
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)
@@ -129,8 +560,11 @@ sys.modules["orca"] = orca
 kp = importlib.reload(k)
 kp.KilnIfsToolMapPackage().register_capabilities()
 cap = registered[0]()
-real_query = kp.query_printer
+real_query, real_afc = kp.query_printer, kp.query_afc
 kp.query_printer = lambda url, timeout: (SLOTS, PRESENT)
+kp.query_afc = lambda url, timeout: None
+real_extras = kp.query_extras
+kp.query_extras = lambda url, timeout: {"mesh": None, "timelapse": None}
 fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(GCODE)
@@ -147,9 +581,28 @@ with open(p, "w") as f:
     f.write(GCODE.replace("PETG", "ASA"))
 r3 = cap.execute(ctx)
 check("orca: mismatch -> RecoverableError", r3.status == "RecoverableError", r3.message)
+# review on: the window comes from orca.host.ui
+with open(p, "w") as f:
+    f.write(GCODE)
+orca.host = types.SimpleNamespace(ui=FakeUI(
+    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"},
+                           "review_off": True}]))
+cap.get_config = lambda: '{"printer_url": "http://p", "review": "on"}'
+saved = []
+cap.save_config = saved.append
+ctx.cancelled = lambda: False
+ctx.output_name = "Tetris.gcode"
+r4 = cap.execute(ctx)
+check("orca: review on opens the window and writes its picks",
+      r4.status == "Success" and "IFS_MAP_TOOL TOOL=0 SLOT=4" in open(p).read()
+      and orca.host.ui.win.posts[0]["job"]["title"] == "Tetris", r4.message)
+check("orca: \"don't show again\" saves review off, keeps the rest",
+      len(saved) == 1 and json.loads(saved[0])["review"] == "off"
+      and json.loads(saved[0])["printer_url"] == "http://p", saved)
 os.unlink(p)
 del sys.modules["orca"]
-kp.query_printer = real_query
+kp.query_printer, kp.query_afc = real_query, real_afc
+kp.query_extras = real_extras
 
 if len(sys.argv) > 1:
     slots, present = k.query_printer(sys.argv[1], 5)
