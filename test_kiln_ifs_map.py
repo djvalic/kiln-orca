@@ -5,6 +5,7 @@ usage: python3 test_kiln_ifs_map.py [PRINTER_URL]
 With PRINTER_URL (e.g. http://<printer-ip>) the printer's live slots are
 also read (read-only query) and a sample file is mapped against them.
 """
+import json
 import os
 import sys
 import tempfile
@@ -40,15 +41,22 @@ SLOTS = {1: ("PETG", (250, 250, 250)), 2: ("PLA", (0, 255, 0)),
 PRESENT = {1, 3, 4}
 
 
-def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None):
+def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
+        review=None, count=4):
     def q(url, timeout):
         if fail:
             raise fail
-        return slots, present
+        return slots, present, count
+
+    def qa(url, timeout):
+        if fail:
+            raise fail
+        return afc
     fd, p = tempfile.mkstemp(suffix=".gcode")
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q)
+    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review,
+                        lambda url, timeout: count)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -58,9 +66,43 @@ lines = GCODE.splitlines(True)
 check("used tools from usage, T and TOOL=", k.used_tools(lines) == [0, 2],
       k.used_tools(lines))
 check("filament types", k.config_list(lines, "filament_type")[2] == "PETG")
-check("family", k.family("PLA-CF") == "PLA" and k.family("SILK") == "PLA")
-check("rank", [k.material_rank("PLA", x) for x in ("PLA", "PLA-CF", "", "PETG")]
-      == [0, 1, 2, 3])
+check("family", k.family("PLA+") == "PLA" and k.family("PETG-HF") == "PETG"
+      and k.family("PLA-CF") == "PLA-CF" == k.family("PLA CF")
+      and k.family("SILK") == "PLA" == k.family("PLA Silk")
+      and k.family("Silk PLA+") == "PLA" and k.family("PETG Silk") == "PETG")
+check("rank", [k.material_rank("PLA", x) for x in
+               ("PLA", "PLA+", "", "PETG", "PLA-CF", "SILK")]
+      == [0, 1, 2, 3, 3, 1])
+check("rank: filled only match themselves, silk is PLA",
+      k.material_rank("PETG-CF", "PETG") == 3
+      and k.material_rank("PLA-CF", "PLA CF") == 1
+      and k.material_rank("SILK", "PLA-SILK") == 1
+      and k.material_rank("PLA", "SILK") == 1
+      and k.material_rank("SILK", "PLA-CF") == 3)
+
+# colour over exact material within a family (AD5X-2: red PLA+, black PLA)
+RED, DARKRED, BLACK = (255, 0, 0), (212, 24, 28), (0, 0, 0)
+fil = {1: ("PLA", RED)}
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("close colour, same family beats far colour, exact", pick[1][0] == 1, pick)
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", (230, 10, 10))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both close: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PLA+", BLACK), 4: ("PLA", (255, 255, 255))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both far: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PETG", RED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("other material never wins on colour", pick[1][0] == 4, pick)
+pick = k.choose([1], {1: ("PLA-CF", RED)},
+                {1: ("PLA", DARKRED), 4: ("PLA-CF", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("PLA-CF: exact material beats close-colour plain PLA", pick[1][0] == 4,
+      pick)
+pick = k.choose([1], fil, {1: ("PLA-CF", DARKRED), 4: ("PLA", BLACK)},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("PLA: plain PLA beats close-colour PLA-CF", pick[1][0] == 4, pick)
 
 ok, msg, out = run(GCODE, {"printer_url": "http://p"})
 check("maps by material and colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out
@@ -72,7 +114,7 @@ fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(out)
 k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
-          lambda u, t: (SLOTS, PRESENT))
+          lambda u, t: (SLOTS, PRESENT, 4), lambda u, t: None)
 again = open(p).read()
 os.unlink(p)
 check("second run: one block", again.count(k.MARK + " start") == 1
@@ -97,6 +139,20 @@ check("offline: unchanged", ok and out == GCODE, msg)
 ok, msg, out = run(GCODE, {"printer_url": "http://p", "if_offline": "error"},
                    fail=OSError("down"))
 check("offline error: stops", not ok, msg)
+DENIED = ('Plugin attempted audited operation "urllib.Request" '
+          "without permission")
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=PermissionError(DENIED))
+check("permission prompt: export stops, file unchanged",
+      not ok and "export again" in msg and out == GCODE, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=k.urllib.error.URLError(PermissionError(DENIED)))
+check("permission prompt wrapped in URLError: export stops",
+      not ok and "export again" in msg and out == GCODE, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=OSError("no permission to route"))
+check("other errors naming 'permission' are offline errors",
+      ok and "not reachable" in msg and out == GCODE, msg)
 ok, msg, out = run(GCODE, {})
 check("no url: unchanged", ok and out == GCODE, msg)
 
@@ -104,6 +160,373 @@ check("no url: unchanged", ok and out == GCODE, msg)
 ok, msg, out = run(GCODE, {"printer_url": "http://p"},
                    slots={s: ("", c) for s, (t, c) in SLOTS.items()})
 check("untyped slots: by colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
+
+# tools above T3 without AFC (Kiln's IFS knows T0-T3 only: a T4 failed a
+# print with "IFS_SWAP CHANNEL=5" on AD5X-2): moved onto free numbers
+G6 = """; HEADER_BLOCK_START
+; HEADER_BLOCK_END
+PRINT_START BED=60 EXTRUDER=220 TOOL=4
+T4
+G1 X10
+T0
+G1 X20
+T4 ; back
+; filament used [mm] = 10.0, 0.00, 0.00, 0.00, 55.5, 0.00
+; filament_type = PLA;PLA;PLA;PLA;PETG;PLA
+; filament_colour = #FF0000;#00FF00;#0000FF;#000000;#FFFFFF;#FFFF00
+; nozzle_temperature = 220,220,220,220,240,220
+; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2
+"""
+ok, msg, out = run(G6, {"printer_url": "http://p"})
+check("T4 renumbered to free T1 and mapped",
+      ok and not any(l.startswith("T4") or "TOOL=4" in l
+                     for l in out.splitlines()) and "\nT1\n" in out
+      and "T1 ; back" in out and "TOOL=1" in out
+      and "IFS_MAP_TOOL TOOL=1 SLOT=1" in out and "T4->T1" in msg,
+      msg + "\n" + out)
+check("renumber swaps per-filament lists",
+      "; filament_type = PLA;PETG;PLA;PLA;PLA;PLA" in out
+      and "; filament_colour = #FF0000;#FFFFFF;#0000FF" in out
+      and "; filament used [mm] = 10.0, 55.5, 0.00, 0.00, 0.00, 0.00" in out
+      and "; nozzle_temperature = 220,240,220" in out, out)
+check("renumber leaves other lists alone",
+      "; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2" in out, out)
+fd, p = tempfile.mkstemp(suffix=".gcode")
+with os.fdopen(fd, "w") as f:
+    f.write(out)
+k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
+          lambda u, t: (SLOTS, PRESENT, 4), lambda u, t: None)
+again = open(p).read()
+os.unlink(p)
+check("renumbered file: second run changes no tool", again.count("\nT1\n") == 1
+      and again.count(k.MARK + " start") == 1 and "renumbered" not in again,
+      again)
+g5 = G6.replace("T0\n", "T0\nT1\nT2\nT3\n")
+ok, msg, out = run(g5, {"printer_url": "http://p"})
+check("five tools without AFC: export stops", not ok and "5 tools" in msg
+      and out == g5, msg)
+seen = {}
+ok, msg, out = run(G6, {"printer_url": "http://p", "review": "on"},
+                   review=lambda job, refresh: (seen.update(job=job),
+                                                ("apply", {"selection": {}}))[1])
+check("T4 file opens the review window", "job" in seen, msg)
+ok, msg, out = run(G6, {"printer_url": "http://p"},
+                   review=lambda job, refresh: ("skip", {}))
+check("review skip still writes the renumbered file",
+      ok and "\nT1\n" in out and "renumbered" in msg, msg + "\n" + out)
+
+# --- AFC on the printer ---------------------------------------------------
+# Moonraker answers as KILN_AFC on AD5X-2 does (AFC_lane objects, IFS unit)
+def afc_get(lanes, multi=True, extra=("AFC_hub IFS", "AFC_extruder extruder")):
+    objs = ["AFC", "ifs"] + list(extra) + [f"AFC_lane {n}" for n in lanes]
+
+    def get(url, timeout):
+        if url.endswith("/list"):
+            return {"objects": objs}
+        if url.endswith("query?AFC"):
+            return {"status": {"AFC": {"lanes": list(lanes),
+                                       "multiple_tool_mapping": multi}}}
+        q = url.split("query?", 1)[1]
+        names = [k.urllib.parse.unquote(x) for x in q.split("&")]
+        return {"status": {n: lanes[n.split(" ", 1)[1]] for n in names}}
+    return get
+
+
+def lane(n, mat, color, load=True, maps=(), unit="IFS"):
+    return {"lane": n, "unit": unit, "material": mat, "color": color,
+            "load": load, "tool_loaded": False, "map": list(maps)}
+
+
+LANES = {"lane1": lane(1, "PETG", "#FAFAFA", maps=["T0"]),
+         "lane2": lane(2, "PLA", "#00FF00", load=False, maps=["T1"]),
+         "lane3": lane(3, "PLA", "#E60A0A", maps=["T2"]),
+         "lane4": lane(4, "PLA", "#000000", maps=["T3"]),
+         "lane5": lane(1, "PLA", "#FF0000", maps=[], unit="Turtle_1")}
+afc = k.query_afc("http://p", 1, afc_get(LANES))
+check("afc query: lanes, present, IFS slots",
+      afc["lanes"] == list(LANES) and afc["present"] == {"lane1", "lane3", "lane4", "lane5"}
+      and afc["ifs"] == {"lane1": 1, "lane2": 2, "lane3": 3, "lane4": 4}
+      and afc["maps"]["lane1"] == ["T0"] and afc["multi"], afc)
+check("afc query: no AFC object -> None",
+      k.query_afc("http://p", 1, lambda u, t: {"objects": ["ifs", "ifs_materials"]}) is None)
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc)
+# T0 red PLA: lane3 (IFS) and lane5 (Box Turtle) both red PLA; lane5 is
+# exact red, so it wins on colour
+check("afc: SET_MAP per tool, no IFS line for a non-IFS lane",
+      ok and "SET_MAP LANE=lane5 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0" not in out
+      and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("afc: IFS line before its SET_MAP",
+      out.index("IFS_MAP_TOOL TOOL=2") < out.index("SET_MAP LANE=lane1"), out)
+
+# empty lane never chosen; two tools on one lane need multiple mapping
+g2 = GCODE.replace("PLA;PLA;PETG;PLA", "PLA;PLA;PLA;PLA").replace(
+    "#FF0000;#00FF00;#FFFFFF", "#000000;#00FF00;#000000")
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=afc)
+check("afc: two tools share a lane (multiple mapping on)",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "SET_MAP LANE=lane4 MAP=T2" in out, out)
+single = dict(afc, multi=False)
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single)
+check("afc: shared lane without multiple mapping stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+
+# a tool AFC doesn't have yet (T5)
+g5 = (GCODE.replace("T2\n", "T5\n")
+      .replace("120.5, 0.00, 33.1, 0.00", "120.5, 0, 0, 0, 0, 9")
+      .replace("PLA;PLA;PETG;PLA", "PLA;PLA;PETG;PLA;PLA;PETG")
+      .replace("#000000\n", "#000000;#000000;#FFFFFF\n"))
+ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=afc)
+check("afc: T5 with a free T1 is renumbered (Kiln's IFS map knows T0-T3)",
+      ok and "T5->T1" in msg and "\nT5\n" not in out
+      and "SET_MAP LANE=lane1 MAP=T1" in out, msg + "\n" + out)
+# five tools: T0-T3 are taken, so T5 stays for AFC
+g5all = (g5.replace("T5\n", "T1\nT2\nT3\nT5\n")
+         .replace("120.5, 0, 0, 0, 0, 9", "120.5, 1, 2, 3, 0, 9"))
+ok, msg, out = run(g5all, {"printer_url": "http://p"}, afc=afc)
+check("afc: new tool -> AFC_ADD_MAPPING, no IFS line for T5",
+      ok and "AFC_ADD_MAPPING LANE=lane1 MAPPING=T5" in out
+      and "IFS_MAP_TOOL TOOL=5" not in out and "renumbered" not in msg,
+      msg + "\n" + out)
+ok, msg, out = run(g5all, {"printer_url": "http://p"}, afc=single)
+check("afc: new tool without multiple mapping stops", not ok and "T5" in msg, msg)
+# a file starting on T5: the first tool has to be T0-T3
+g5first = g5all.replace("TOOL=0", "TOOL=5")
+ok, msg, out = run(g5first, {"printer_url": "http://p"}, afc=afc)
+check("afc: first tool T5 with T0-T3 all used stops",
+      not ok and "starts with T5" in msg and out == g5first, msg)
+g6 = (g5all.replace("TOOL=0", "TOOL=5").replace("T3\n", "T6\n")
+      .replace("120.5, 1, 2, 3, 0, 9", "120.5, 1, 2, 0, 0, 9, 4")
+      .replace("PLA;PLA;PETG;PLA;PLA;PETG", "PLA;PLA;PETG;PLA;PLA;PETG;PLA")
+      .replace("#000000;#000000;#FFFFFF", "#000000;#000000;#FFFFFF;#000000"))
+ok, msg, out = run(g6, {"printer_url": "http://p"}, afc=afc)
+check("afc: first tool moves onto the free T3, T6 stays for AFC",
+      ok and "T5->T3" in msg and "TOOL=3" in out
+      and "AFC_ADD_MAPPING LANE=lane4 MAPPING=T6" in out, msg + "\n" + out)
+
+# material on no lane
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc)
+check("afc: mismatch stops", not ok and "ABS" in msg and "AFC lanes" in msg, msg)
+
+# use_afc never: the IFS path even with AFC
+ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "never"}, afc=afc)
+check("use_afc never: IFS slots", ok and "SET_MAP" not in out
+      and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
+
+
+# review window: the job it gets, and what each answer does
+seen = {}
+
+
+def answer(action, sel=None):
+    def review(job, refresh):
+        seen["job"], seen["refresh"] = job, refresh
+        if action == "cancel":
+            return action, sel
+        return action, {"selection": sel}
+    return review
+
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane4", "2": "lane1"}))
+job = seen["job"]
+check("review: job has tools, lanes, auto picks",
+      [f["tool"] for f in job["filaments"]] == [0, 2]
+      and [l["id"] for l in job["lanes"]] == list(LANES)
+      and job["picks"] == {"0": "lane5", "2": "lane1"}
+      and job["source"] == "AFC lanes" and job["multi"]
+      and not next(l for l in job["lanes"] if l["id"] == "lane2")["loaded"]
+      and job["known"] == ["T0", "T1", "T2", "T3"], job)
+check("review: fit = material rank + colour far",
+      job["fit"]["0"]["lane4"] == [0, True] and job["fit"]["0"]["lane1"][0] == 3
+      and job["fit"]["0"]["lane5"] == [0, False], job["fit"])
+check("review: apply writes the hand picks",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out
+      and "(picked by hand)" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("review: refresh re-reads the printer",
+      seen["refresh"]()["picks"] == {"0": "lane5", "2": "lane1"})
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("skip"))
+check("review: skip leaves the file unchanged", ok and k.MARK not in out, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("cancel", "closed"))
+check("review: cancel stops the export", not ok and msg == "closed"
+      and k.MARK not in out, msg)
+# a material on no lane: no automatic map, but the user may pick one
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane3", "2": "lane1"}))
+check("review: hand-picked material mismatch is allowed",
+      ok and "SET_MAP LANE=lane3 MAP=T0" in out and "(material differs)" in out,
+      msg + "\n" + out)
+check("review: no auto pick for a material on no lane -> closest shown",
+      seen["job"]["picks"]["2"] is not None, seen["job"]["picks"])
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single,
+                   review=answer("apply", {"0": "lane4", "2": "lane4"}))
+check("review: shared lane without multiple mapping still stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=answer("apply", {"0": "4", "2": "1"}))
+check("review: IFS slots picked by hand",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out
+      and seen["job"]["source"] == "IFS slots" and seen["job"]["known"] is None
+      and [l["label"] for l in seen["job"]["lanes"]][0] == "Slot 1", msg + "\n" + out)
+
+def height(n):
+    return k.window_height({"filaments": [None] * n})
+
+
+check("window: grows with tools, capped",
+      height(1) < height(2) < height(3) and height(12) == 900,
+      [height(1), height(2), height(12)])
+
+# one network grant for the whole printer: OrcaSlicer's audit hook sees
+# the bare scheme://host first
+audited = []
+sys.addaudithook(lambda ev, args: audited.append(args[0])
+                 if ev == "urllib.Request" else None)
+run(GCODE, {"printer_url": "http://p:7125/"})
+k.request_host_access("http://[fe80::1]:80/x")
+check("host grant asked for scheme://host only",
+      audited[:2] == ["http://p", "http://[fe80::1]"], audited)
+
+# gcode_details: thumbnail, time, grams
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+det = k.gcode_details([
+    "; thumbnail begin 2x2 80\n", "; " + png + "\n", "; thumbnail end\n",
+    "; thumbnail begin 4x4 80\n", "; " + png + "XX\n", "; thumbnail end\n",
+    "; estimated printing time (normal mode) = 16m 40s\n",
+    "; filament used [g] = 1.5, 0.00, 3.8\n",
+    "; total filament used [g] = 5.3\n"])
+check("details: largest thumbnail, time, grams",
+      det["thumbnail"].endswith(png + "XX") and det["time"] == "16m 40s"
+      and det["total"] == 5.3 and det["grams"][2] == 3.8, det)
+
+# review_dialog with a stand-in for OrcaSlicer's window API
+import threading as _th  # noqa: E402
+
+
+class FakeWin:
+    def __init__(self, on_message, on_close, script):
+        self.on_message, self.on_close = on_message, on_close
+        self.posts, self.open, self.script = [], True, list(script)
+        _th.Thread(target=self.drive, daemon=True).start()
+
+    def drive(self):
+        import time as _t
+        for m in self.script:
+            _t.sleep(0.05)
+            if m == "close":
+                self.open = False
+                self.on_close()
+            else:
+                self.on_message(m)
+
+    def post(self, m):
+        self.posts.append(m)
+
+    def is_open(self):
+        return self.open
+
+    def close(self):
+        self.open = False
+
+
+class FakeUI:
+    WINDOW_MODAL = 1
+
+    def __init__(self, script):
+        self.script, self.win = script, None
+
+    def create_window(self, html, title, width, height, style, on_message,
+                      on_close):
+        assert "window.orca.postMessage" in html
+        self.win = FakeWin(on_message, on_close, self.script)
+        return self.win
+
+
+job0 = {"filaments": [{"tool": 0}], "picks": {"0": "lane1"}}
+ui = FakeUI([{"action": "ready"}, {"action": "heartbeat"},
+             {"action": "refresh"},
+             {"action": "apply", "selection": {"0": "lane3"}}])
+res = k.review_dialog(ui, job0, lambda: dict(job0, picks={"0": "lane9"}))
+check("dialog: ready -> job, refresh -> new job, apply -> selection",
+      res == ("apply", {"selection": {"0": "lane3"}})
+      and ui.win.posts[0]["job"] is job0
+      and ui.win.posts[1]["job"]["picks"] == {"0": "lane9"}
+      and not ui.win.open, (res, ui.win.posts))
+ui = FakeUI([{"action": "ready"}, "close"])
+check("dialog: closing the window cancels",
+      k.review_dialog(ui, job0, None)[0] == "cancel")
+ui = FakeUI([{"action": "ready"}, {"action": "refresh"}, {"action": "skip"}])
+
+
+def broken():
+    raise OSError("timed out")
+
+
+res = k.review_dialog(ui, job0, broken)
+check("dialog: refresh error shown, skip works",
+      res == ("skip", {"selection": None})
+      and ui.win.posts[1]["kind"] == "error", ui.win.posts)
+off = []
+ui = FakeUI([{"action": "ready"}, {"action": "skip", "review_off": True}])
+res = k.review_dialog(ui, job0, None, save=off.append)
+check("dialog: \"don't show again\" is saved",
+      res[0] == "skip" and off == [{"review": "off"}], (res, off))
+ui = FakeUI([{"action": "ready"}, {"action": "cancel", "review_off": True}])
+off = []
+k.review_dialog(ui, job0, None, save=off.append)
+check("dialog: cancel saves nothing", off == [])
+ui = FakeUI([])
+res = k.review_dialog(ui, job0, None, first=0.3, reopen=())
+check("dialog: a window that never shows -> map without it",
+      res[0] == "auto" and "did not open" in res[1], res)
+ui = FakeUI([{"action": "ready"}])
+check("dialog: a window that shows, then stops answering, cancels",
+      k.review_dialog(ui, job0, None, stall=0.3)[0] == "cancel")
+
+
+class SeqUI(FakeUI):
+    """One script per window opened; an Exception in the list is raised
+    by create_window."""
+    def __init__(self, scripts):
+        self.scripts, self.wins = list(scripts), []
+
+    def create_window(self, **kw):
+        script = self.scripts.pop(0)
+        if isinstance(script, Exception):
+            raise script
+        self.win = FakeWin(kw["on_message"], kw["on_close"], script)
+        self.wins.append(self.win)
+        return self.win
+
+
+ui = SeqUI([[], [{"action": "ready"},
+                 {"action": "apply", "selection": {"0": "lane3"}}]])
+res = k.review_dialog(ui, job0, None, reopen=(0.3,))
+check("dialog: a blank window is closed and opened again",
+      res == ("apply", {"selection": {"0": "lane3"}}) and len(ui.wins) == 2
+      and not ui.wins[0].open, res)
+ui = SeqUI([RuntimeError("no GUI")])
+res = k.review_dialog(ui, job0, None)
+check("dialog: create_window failing -> map without it",
+      res[0] == "auto" and "no GUI" in res[1], res)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=lambda job, refresh: ("auto", "window gone"))
+check("review auto: mapped as with review off",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out
+      and "window gone, mapped without it" in msg, msg)
+
+
+def boom(job, refresh):
+    raise RuntimeError("deadlock guard")
+
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, review=boom)
+check("review raising: mapped as with review off",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out and "deadlock guard" in msg,
+      msg)
 
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)
@@ -129,8 +552,9 @@ sys.modules["orca"] = orca
 kp = importlib.reload(k)
 kp.KilnIfsToolMapPackage().register_capabilities()
 cap = registered[0]()
-real_query = kp.query_printer
-kp.query_printer = lambda url, timeout: (SLOTS, PRESENT)
+real_query, real_afc = kp.query_printer, kp.query_afc
+kp.query_printer = lambda url, timeout: (SLOTS, PRESENT, 4)
+kp.query_afc = lambda url, timeout: None
 fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(GCODE)
@@ -147,16 +571,135 @@ with open(p, "w") as f:
     f.write(GCODE.replace("PETG", "ASA"))
 r3 = cap.execute(ctx)
 check("orca: mismatch -> RecoverableError", r3.status == "RecoverableError", r3.message)
+# review on: the window comes from orca.host.ui
+with open(p, "w") as f:
+    f.write(GCODE)
+orca.host = types.SimpleNamespace(ui=FakeUI(
+    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"},
+                           "review_off": True}]))
+cap.get_config = lambda: '{"printer_url": "http://p", "review": "on"}'
+saved = []
+cap.save_config = saved.append
+ctx.cancelled = lambda: False
+ctx.output_name = "Tetris.gcode"
+r4 = cap.execute(ctx)
+check("orca: review on opens the window and writes its picks",
+      r4.status == "Success" and "IFS_MAP_TOOL TOOL=0 SLOT=4" in open(p).read()
+      and orca.host.ui.win.posts[0]["job"]["title"] == "Tetris", r4.message)
+check("orca: \"don't show again\" saves review off, keeps the rest",
+      len(saved) == 1 and json.loads(saved[0])["review"] == "off"
+      and json.loads(saved[0])["printer_url"] == "http://p", saved)
 os.unlink(p)
 del sys.modules["orca"]
-kp.query_printer = real_query
+kp.query_printer, kp.query_afc = real_query, real_afc
+
+# --- more than 4 slots (splitter, Kiln OS v1.3.0-rc7) ----------------------
+check("channel_count: ifs, ifs_materials, else 4",
+      k.channel_count({"ifs": {"channel_count": 8}}) == 8
+      and k.channel_count({"ifs_materials": {"channel_count": 12}}) == 12
+      and k.channel_count({"ifs": {}}) == 4
+      and k.channel_count({"ifs": {"channel_count": 40}}) == 4
+      and k.channel_count({"ifs": {"channel_count": True}}) == 4)
+
+
+def fake_urlopen(status):
+    class R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"result": {"status": status}}).encode()
+    return lambda url, timeout=None: R()
+
+
+real_urlopen = k.urllib.request.urlopen
+k.urllib.request.urlopen = fake_urlopen({
+    "ifs_materials": {"channel_count": 8, "slots": {
+        "1": {"type": "PLA", "color": "#FF0000"},
+        "6": {"type": "PETG \nM112", "color": "#00FF00"},
+        "9": {"type": "PLA", "color": "#0000FF"}}},
+    "ifs": {"connected": True, "channel_count": 8,
+            "loaded_channels": [1, 6]}})
+try:
+    qs, qp, qn = k.query_printer("http://p", 1)
+finally:
+    k.urllib.request.urlopen = real_urlopen
+check("query: 8 slots, slot above the count dropped, control chars gone",
+      qn == 8 and set(qs) == {1, 6} and qs[6][0] == "PETG M112"
+      and qp == {1, 6}, (qs, qp, qn))
+k.urllib.request.urlopen = fake_urlopen({"ifs_materials": {"slots": {}}})
+try:
+    check("query: older Kiln OS without channel_count -> 4 slots",
+          k.query_printer("http://p", 1)[2] == 4)
+finally:
+    k.urllib.request.urlopen = real_urlopen
+check("query_count: AFC printer's IFS slot count, 4 on error",
+      k.query_count("http://p", 1, lambda u, t: {"status": {"ifs": {
+          "channel_count": 12}}}) == 12
+      and k.query_count("http://p", 1, lambda u, t: 1 / 0) == 4)
+
+G5 = """; HEADER_BLOCK_START
+PRINT_START TOOL=0
+T4
+; filament used [mm] = 10, 0, 0, 0, 20
+; filament_type = PLA;PLA;PLA;PLA;PETG
+; filament_colour = #FF0000;#000000;#000000;#000000;#00FF00
+"""
+S8 = {1: ("PLA", (250, 0, 0)), 4: ("PLA", (0, 0, 0)),
+      6: ("PETG", (0, 250, 0))}
+ok, msg, out = run(G5, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=8)
+check("8 slots: T4 stays T4 and goes to slot 6",
+      ok and "IFS_MAP_TOOL TOOL=4 SLOT=6" in out and "\nT4\n" in out
+      and "renumbered" not in out, msg + "\n" + out)
+ok, msg, out = run(G5, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=4)
+check("4 slots: the same file renumbers T4 and can't reach slot 6",
+      not ok and "PETG" in msg, msg)
+G9 = G5.replace("10, 0, 0, 0, 20", "10, 1, 1, 1, 1, 1, 1, 1, 1").replace(
+    "PLA;PLA;PLA;PLA;PETG", ";".join(["PLA"] * 9)).replace(
+    "#FF0000;#000000;#000000;#000000;#00FF00", ";".join(["#FF0000"] * 9))
+ok, msg, out = run(G9, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=8)
+check("8 slots without AFC: a 9-tool file is refused with the count",
+      not ok and "T0-T7" in msg, msg)
+
+# --- printer text that would add a G-code line ------------------------------
+bad = dict(LANES)
+bad["lane1"] = lane(1, "PETG\nM112", "#FAFAFA", maps=["T0"])
+bad["lane 9\nM112"] = lane(9, "PLA", "#FF0000", unit="Turtle_1")
+# "$" also matches before a final line break: the name must match whole
+bad["lane1\n"] = lane(1, "PLA", "#FF0000", unit="Turtle_1")
+bafc = k.query_afc("http://p", 1, afc_get(bad))
+check("afc query: bad lane name left out, material cleaned",
+      "lane 9\nM112" not in bafc["lanes"] and "lane1\n" not in bafc["lanes"]
+      and bafc["slots"]["lane1"][0] == "PETG M112", bafc)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=bafc)
+check("afc: no live line from printer text",
+      ok and not any(l.startswith("M112") for l in out.splitlines()),
+      msg + "\n" + out)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=lambda job, refresh: (
+                       "apply", {"selection": {"0": "lane3\nM112",
+                                               "2": "lane1"}}))
+check("review: a pick that isn't a lane is refused",
+      not ok and "T0: no lane picked" in msg, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=lambda job, refresh: (
+                       "apply", {"selection": {"0": "3\nM112", "2": "9"}}))
+check("review: a pick that isn't a slot is refused",
+      not ok and "T0: no slot picked" in msg and "T2: no slot picked" in msg,
+      msg)
 
 if len(sys.argv) > 1:
-    slots, present = k.query_printer(sys.argv[1], 5)
+    slots, present, count = k.query_printer(sys.argv[1], 5)
     print("printer slots:", {s: k.describe(*v) for s, v in slots.items()},
-          "with filament:", present)
+          "with filament:", present, "slot count:", count)
     ok, msg, out = run(GCODE, {"printer_url": sys.argv[1], "on_mismatch": "keep"},
-                       slots=slots, present=present)
+                       slots=slots, present=present, count=count)
     print("sample file:", msg)
     check("live printer query", ok, msg)
 

@@ -16,15 +16,21 @@ import it with File > Import > Import Configs.
 
 ## What it does
 
-On Kiln OS, slicer tool T0-T3 loads IFS slot 1-4 unless the file says
-otherwise. At the G-code post-processing step this plugin:
+On Kiln OS, slicer tool T*n* loads IFS slot *n*+1 unless the file says
+otherwise: T0-T3 to slots 1-4 on one IFS, and up to T15 to slot 16 with two
+to four IFS units through a splitter (Kiln OS v1.3.0-rc7 and later). At the
+G-code post-processing step this plugin:
 
 1. reads the tools the file uses and their filament type and colour;
-2. asks the printer what is in each slot (Moonraker,
-   `/printer/objects/query?ifs_materials&ifs`, read-only);
+2. asks the printer how many slots it has and what is in each (Moonraker,
+   `/printer/objects/query?ifs_materials&ifs`, read-only; an older Kiln OS
+   that doesn't report `channel_count` counts as 4 slots);
 3. picks for each tool a slot with filament and the same material (exact
-   match first, then the same family such as PLA-CF for PLA), nearest colour
-   first, and the tool's own slot on a tie;
+   match first, then the same family such as PLA+ or silk for PLA; carbon-
+   or glass-filled filaments (-CF, -GF) only match their own kind),
+   nearest colour first, and the tool's own slot on a tie. A same-family
+   slot of a close colour beats an exact-material slot of a clearly
+   different colour, so red PLA goes to red PLA+ rather than to black PLA;
 4. adds `IFS_MAP_TOOL TOOL=n SLOT=m` lines at the top of the file, with a
    comment per tool:
 
@@ -43,7 +49,63 @@ filament.
 
 Slot materials come from the printer's touch screen or
 `IFS_SET_MATERIAL SLOT=n TYPE=PLA COLOR=RRGGBB`. A slot without a type is
-matched by colour alone.
+matched by colour alone. Control characters in a slot or lane material
+become spaces, and an AFC lane whose name isn't letters, digits, `_`, `.`
+or `-` is left out, so printer text can't add a G-code line to the file.
+
+### Printers with AFC
+
+When the printer runs [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On)
+(for example the KILN_AFC plugin), the plugin maps to AFC's lanes instead:
+every lane of every unit, with AFC's material and colour, and a lane counts
+as loaded when AFC says so. Each tool gets AFC's own command, after an
+`IFS_MAP_TOOL` line for a lane of an IFS unit, so Kiln's tool map agrees
+(KILN_AFC copies Kiln's tool map into AFC):
+
+```
+; kiln-orca start (AFC lane map from http://<printer-ip>)
+; kiln-orca: T0 PLA #FF0000 -> lane5 PLA #FF0000
+SET_MAP LANE=lane5 MAP=T0
+; kiln-orca: T2 PETG #FFFFFF -> lane1 PETG #FAFAFA
+IFS_MAP_TOOL TOOL=2 SLOT=1
+SET_MAP LANE=lane1 MAP=T2
+; kiln-orca end
+```
+
+A tool AFC doesn't have yet gets `AFC_ADD_MAPPING`. Two tools on one lane
+and new tools need `enable_multiple_mapping: True` in `[AFC]`; without it
+the export stops and says so. AFC keeps the map after the print (Kiln puts
+the IFS lanes back to T*n* -> slot *n*+1 when the print ends). A tool added
+with `AFC_ADD_MAPPING` stays in AFC for good: AFC saves it, so the extra tool
+is still there after the print and after a restart, until you remove it with
+`AFC_REMOVE_MAPPING MAPPING=T5` (for T5). Set
+`use_afc` to `never` to map to the IFS slots as on a printer without AFC.
+
+### Review window
+
+With `review` set to `on`, the export or upload stops on a window before the
+file is written: the print's thumbnail, time and weight, and one row per
+tool with the lane (or slot) the plugin picked. A note under a row says when
+the lane is only the same family, its colour differs, or its material
+differs. Change any lane in its list; empty lanes can't be picked.
+
+- **Continue** writes the map with your picks and lets OrcaSlicer go on
+  (export, upload, or upload and print). A material you picked by hand
+  is not refused; the comment line says "picked by hand".
+- **Skip mapping** goes on without a map.
+- **Cancel** (or closing the window) stops the export.
+- **Refresh** reads the printer again.
+- **Don't show this window again**, ticked when you Continue or Skip, sets
+  `review` back to `off` (turn it on again in the plugin's Config).
+
+The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
+older one the plugin maps without asking. If the window can't open, or hasn't
+shown after 5 minutes (it waits while OrcaSlicer's own export warnings are
+open), the plugin maps without it, as with `review` off, and the export
+message says so. A window that stays blank is closed and opened again. It
+works with AFC's multiple tool mapping and with tools beyond the IFS slots,
+which the separate "AFC tool remap" plugin refuses; turn that plugin off for
+a Kiln printer so only one of them maps.
 
 ## Requirements
 
@@ -62,7 +124,10 @@ matched by colour alone.
    the post-processing scripts, add *Kiln IFS Tool Map* to **Slicing
    Pipeline Plugin** (`slicing_pipeline_plugin`).
 4. On the first export, OrcaSlicer asks whether the plugin may connect to the
-   printer. Answer Yes; OrcaSlicer remembers it.
+   printer (`http://<printer-ip>`, the whole printer, so it asks only once).
+   Answer Yes, then export again: OrcaSlicer blocks that first request even
+   when you allow it, and the plugin stops the export rather than send an
+   unmapped file.
 
 ## Settings
 
@@ -72,6 +137,8 @@ matched by colour alone.
 | `on_mismatch` | `"error"` | `error`: stop the export when a tool's material is in no slot (or no slot has filament). `keep`: leave that tool on its default slot and map the rest. |
 | `if_offline` | `"skip"` | `skip`: printer unreachable, file left unchanged. `error`: stop the export. |
 | `timeout` | `3` | Seconds to wait for the printer. |
+| `review` | `"off"` | `on`: show the [review window](#review-window) before the file is written, to check or change each tool's lane. `off`: map without asking. |
+| `use_afc` | `"auto"` | `auto`: map to AFC's lanes when the printer runs AFC (see [Printers with AFC](#printers-with-afc)). `never`: always map to the IFS slots. |
 
 ## Related: filament sync
 
