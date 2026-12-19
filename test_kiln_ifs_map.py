@@ -41,8 +41,11 @@ SLOTS = {1: ("PETG", (250, 250, 250)), 2: ("PLA", (0, 255, 0)),
 PRESENT = {1, 3, 4}
 
 
+NO_EXTRAS = {"mesh": None, "timelapse": None}
+
+
 def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
-        review=None, count=4):
+        review=None, extras=NO_EXTRAS, count=4):
     def q(url, timeout):
         if fail:
             raise fail
@@ -56,7 +59,8 @@ def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
     with os.fdopen(fd, "w") as f:
         f.write(text)
     ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review,
-                        lambda url, timeout: count)
+                        lambda url, timeout: extras,
+                        count_query=lambda url, timeout: count)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -318,12 +322,12 @@ check("use_afc never: IFS slots", ok and "SET_MAP" not in out
 seen = {}
 
 
-def answer(action, sel=None):
+def answer(action, sel=None, opts=None):
     def review(job, refresh):
         seen["job"], seen["refresh"] = job, refresh
         if action == "cancel":
             return action, sel
-        return action, {"selection": sel}
+        return action, {"selection": sel, "options": opts or {}}
     return review
 
 
@@ -372,13 +376,195 @@ check("review: IFS slots picked by hand",
       and seen["job"]["source"] == "IFS slots" and seen["job"]["known"] is None
       and [l["label"] for l in seen["job"]["lanes"]][0] == "Slot 1", msg + "\n" + out)
 
-def height(n):
-    return k.window_height({"filaments": [None] * n})
+# bed mesh and timelapse boxes
+GOPT = GCODE.replace("PRINT_START BED=60 EXTRUDER=220 TOOL=0",
+                     "PRINT_START BED=60 EXTRUDER=220 TOOL=0 ; start").replace(
+    "G1 X10 Y10\n", ";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10\n;LAYER_CHANGE\n;Z:0.4\n")
+TL_ON = {"enabled": True, "mode": "layermacro"}
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": TL_ON},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "timelapse": True}))
+check("options: offered with the printer's defaults",
+      seen["job"]["options"] == {"level": {"value": True, "printer": 1,
+                                           "mode": None},
+                                 "timelapse": {"value": False, "enabled": True,
+                                               "mode": "layermacro"}},
+      seen["job"]["options"])
+check("options: LEVEL=0 on PRINT_START, a frame per layer",
+      ok and "PRINT_START BED=60 EXTRUDER=220 TOOL=0 LEVEL=0 ; start" in out
+      and out.count("TIMELAPSE_TAKE_FRAME") == 2
+      and ";LAYER_CHANGE\nTIMELAPSE_TAKE_FRAME\n" in out
+      and "bed mesh off, timelapse on" in msg, msg + "\n" + out)
+ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
+                    extras={"mesh": 1, "timelapse": TL_ON},
+                    review=answer("skip", None, {"level": True,
+                                                 "timelapse": False}))
+check("options: file's own LEVEL= and frames are the defaults",
+      seen["job"]["options"]["level"]["value"] is False
+      and seen["job"]["options"]["timelapse"]["value"] is True,
+      seen["job"]["options"])
+check("options: skip still writes them (back to the printer's default:"
+      " LEVEL= taken out, frames removed)",
+      ok and "TOOL=0 ; start" in out2 and "LEVEL=" not in out2
+      and "TIMELAPSE_TAKE_FRAME" not in out2
+      and "SET_MAP" not in out2 and "timelapse off" in msg, msg + "\n" + out2)
+TL_OFF = {"enabled": False, "mode": "layermacro"}
+ok, msg, out = run(GOPT, {"printer_url": "http://p", "timelapse": True},
+                   afc=afc, extras={"mesh": 0, "timelapse": TL_OFF},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"}))
+check("options: timelapse starts from the file (no frames), not a saved"
+      " choice; printer setting shown",
+      seen["job"]["options"]["timelapse"] == dict(TL_OFF, value=False)
+      and seen["job"]["options"]["level"]["value"] is False
+      and "TIMELAPSE_TAKE_FRAME" not in out and "LEVEL=" not in out,
+      (seen["job"]["options"], out))
+GFR = GOPT.replace(";Z:0.2\n", ";Z:0.2\nTIMELAPSE_TAKE_FRAME\n")
+ok, msg, out = run(GFR, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": TL_ON},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "timelapse": True}))
+check("options: untouched timelapse box keeps the file's own frames",
+      ok and seen["job"]["options"]["timelapse"]["value"] is True
+      and out.count("TIMELAPSE_TAKE_FRAME") == 1 and "timelapse" not in msg,
+      msg + "\n" + out)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": TL_ON},
+                   review=answer("skip", None, {"level": True,
+                                                "timelapse": False}))
+check("options: skip with every box untouched leaves the file unchanged",
+      ok and out == GOPT and "file unchanged" in msg, msg)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": {"enabled": True,
+                                                    "mode": "hyperlapse"}},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"}))
+check("options: hyperlapse mode is passed to the window",
+      seen["job"]["options"]["timelapse"]["mode"] == "hyperlapse",
+      seen["job"]["options"])
+ok, msg, out = run(GCODE.replace("PRINT_START", "START_PRINT"),
+                   {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "timelapse": True}))
+check("options: no PRINT_START line / no timelapse plugin -> no boxes,"
+      " answers ignored", seen["job"]["options"] == {}
+      and "LEVEL=" not in out and "TIMELAPSE" not in out, (seen["job"], out))
+
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "adaptive": False}))
+check("options: mesh area offered with the printer's adaptive_mesh",
+      seen["job"]["options"]["adaptive"] == {"value": True, "printer": 1},
+      seen["job"]["options"])
+check("options: full bed -> ADAPTIVE=0 (mesh is the default: no LEVEL=)",
+      ok and "TOOL=0 ADAPTIVE=0 ; start" in out
+      and "bed mesh full bed" in msg, msg + "\n" + out)
+ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
+                    extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                    review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                  {"level": True, "adaptive": True}))
+check("options: file's ADAPTIVE= is the default; the printer's choice "
+      "takes it out",
+      seen["job"]["options"]["adaptive"]["value"] is False
+      and "TOOL=0 ; start" in out2 and "ADAPTIVE=" not in out2
+      and "bed mesh adaptive" in msg, msg + "\n" + out2)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "adaptive": False}))
+check("options: mesh off -> ADAPTIVE= left out",
+      ok and "LEVEL=0 ; start" in out and "ADAPTIVE=" not in out
+      and "bed mesh off" in msg, msg + "\n" + out)
 
 
-check("window: grows with tools, capped",
-      height(1) < height(2) < height(3) and height(12) == 900,
-      [height(1), height(2), height(12)])
+# Kiln's KILN_Z_MODE: without LEVEL= the mode decides (only mesh meshes),
+# so the box writes LEVEL= only to differ from it
+ZX = {"mesh": 1, "adaptive": 1, "timelapse": None}
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="none"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False}))
+check("z mode none: box starts off, off leaves LEVEL= out",
+      seen["job"]["options"]["level"] == {"value": False, "printer": 0,
+                                          "mode": "none"}
+      and ok and "LEVEL=" not in out and "bed mesh off (Z mode none)" in msg,
+      (seen["job"]["options"], msg))
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="none"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True}))
+check("z mode none: box on -> LEVEL=1", ok and "TOOL=0 LEVEL=1 ; start" in out,
+      msg + "\n" + out)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, mesh=0, z_mode="mesh"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True}))
+check("z mode mesh wins over mesh_every_print: on leaves LEVEL= out",
+      seen["job"]["options"]["level"]["value"] is True
+      and ok and "LEVEL=" not in out, (seen["job"]["options"], out))
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="auto"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "adaptive": True}))
+check("z mode auto: on -> LEVEL=1 (ADAPTIVE= = printer's, left out)",
+      ok and "TOOL=0 LEVEL=1 ; start" in out and "ADAPTIVE=" not in out,
+      msg + "\n" + out)
+gl1 = GOPT.replace("TOOL=0 ; start", "TOOL=0 LEVEL=1 ; start")
+ok, msg, out = run(gl1, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="none"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False}))
+check("z mode none: file's LEVEL=1 unticked -> LEVEL= taken out (no probe)",
+      ok and "TOOL=0 ; start" in out and "LEVEL=" not in out, out)
+gl0 = GOPT.replace("TOOL=0 ; start", "TOOL=0 LEVEL=0 ; start")
+ok, msg, out = run(gl0, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="none"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False}))
+check("z mode none: file's LEVEL=0 left as it started stays",
+      ok and "TOOL=0 LEVEL=0 ; start" in out, out)
+
+
+def extras_get(status, settings=None):
+    def get(url, timeout):
+        if url.endswith("/machine/timelapse/settings"):
+            if settings is None:
+                raise OSError("404")
+            return settings
+        return {"status": status}
+    return get
+
+
+check("extras: mesh and timelapse enabled",
+      k.query_extras("http://p", 1, extras_get(
+          {"gcode_macro PRINT_START": {"mesh_every_print": 0,
+                                       "adaptive_mesh": 0}},
+          {"enabled": True, "mode": "hyperlapse"})) == {
+          "mesh": 0, "adaptive": 0, "z_mode": None,
+          "timelapse": {"enabled": True, "mode": "hyperlapse"}})
+check("extras: no macros, no timelapse settings -> nothing offered",
+      k.query_extras("http://p", 1, extras_get({}))
+      == {"mesh": None, "adaptive": None, "z_mode": None, "timelapse": None})
+check("extras: zmod-compat's empty TIMELAPSE_TAKE_FRAME is not a timelapse"
+      " plugin", k.query_extras("http://p", 1, extras_get(
+          {"gcode_macro TIMELAPSE_TAKE_FRAME": {}}))["timelapse"] is None)
+check("extras: KILN_Z_MODE's mode",
+      k.query_extras("http://p", 1, extras_get(
+          {"gcode_macro PRINT_START": {"mesh_every_print": 1},
+           "gcode_macro KILN_Z_MODE": {"mode": "auto", "source": "saved"}}))
+      ["z_mode"] == "auto")
+
+
+def height(n, opts):
+    return k.window_height({"filaments": [None] * n, "options": opts})
+
+
+both = {"level": {}, "timelapse": {}}
+check("window: grows with tools and option lines, capped",
+      height(1, {}) < height(2, {}) < height(2, both) < height(3, both)
+      and height(2, both) >= 620 and height(12, both) == 900,
+      [height(1, {}), height(2, both), height(12, both)])
 
 # one network grant for the whole printer: OrcaSlicer's audit hook sees
 # the bare scheme://host first
@@ -451,7 +637,7 @@ ui = FakeUI([{"action": "ready"}, {"action": "heartbeat"},
              {"action": "apply", "selection": {"0": "lane3"}}])
 res = k.review_dialog(ui, job0, lambda: dict(job0, picks={"0": "lane9"}))
 check("dialog: ready -> job, refresh -> new job, apply -> selection",
-      res == ("apply", {"selection": {"0": "lane3"}})
+      res == ("apply", {"selection": {"0": "lane3"}, "options": {}})
       and ui.win.posts[0]["job"] is job0
       and ui.win.posts[1]["job"]["picks"] == {"0": "lane9"}
       and not ui.win.open, (res, ui.win.posts))
@@ -467,13 +653,16 @@ def broken():
 
 res = k.review_dialog(ui, job0, broken)
 check("dialog: refresh error shown, skip works",
-      res == ("skip", {"selection": None})
+      res == ("skip", {"selection": None, "options": {}})
       and ui.win.posts[1]["kind"] == "error", ui.win.posts)
 off = []
-ui = FakeUI([{"action": "ready"}, {"action": "skip", "review_off": True}])
+ui = FakeUI([{"action": "ready"},
+             {"action": "skip", "review_off": True,
+              "options": {"timelapse": True, "level": False}}])
 res = k.review_dialog(ui, job0, None, save=off.append)
-check("dialog: \"don't show again\" is saved",
-      res[0] == "skip" and off == [{"review": "off"}], (res, off))
+check("dialog: \"don't show again\" saved, no timelapse choice",
+      res[0] == "skip" and res[1]["options"]["level"] is False
+      and off == [{"review": "off"}], (res, off))
 ui = FakeUI([{"action": "ready"}, {"action": "cancel", "review_off": True}])
 off = []
 k.review_dialog(ui, job0, None, save=off.append)
@@ -506,7 +695,8 @@ ui = SeqUI([[], [{"action": "ready"},
                  {"action": "apply", "selection": {"0": "lane3"}}]])
 res = k.review_dialog(ui, job0, None, reopen=(0.3,))
 check("dialog: a blank window is closed and opened again",
-      res == ("apply", {"selection": {"0": "lane3"}}) and len(ui.wins) == 2
+      res == ("apply", {"selection": {"0": "lane3"}, "options": {}})
+      and len(ui.wins) == 2
       and not ui.wins[0].open, res)
 ui = SeqUI([RuntimeError("no GUI")])
 res = k.review_dialog(ui, job0, None)
@@ -555,6 +745,8 @@ cap = registered[0]()
 real_query, real_afc = kp.query_printer, kp.query_afc
 kp.query_printer = lambda url, timeout: (SLOTS, PRESENT, 4)
 kp.query_afc = lambda url, timeout: None
+real_extras = kp.query_extras
+kp.query_extras = lambda url, timeout: {"mesh": None, "timelapse": None}
 fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(GCODE)
@@ -592,6 +784,7 @@ check("orca: \"don't show again\" saves review off, keeps the rest",
 os.unlink(p)
 del sys.modules["orca"]
 kp.query_printer, kp.query_afc = real_query, real_afc
+kp.query_extras = real_extras
 
 # --- more than 4 slots (splitter, Kiln OS v1.3.0-rc7) ----------------------
 check("channel_count: ifs, ifs_materials, else 4",

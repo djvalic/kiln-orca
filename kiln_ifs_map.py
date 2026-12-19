@@ -644,6 +644,148 @@ def gcode_details(lines):
             "time": stats.get("estimated printing time (normal mode)")}
 
 
+def query_extras(url, timeout, get=get_json):
+    """Print options the printer offers for the review window:
+    {"mesh": PRINT_START's mesh_every_print (None: no PRINT_START macro),
+     "adaptive": PRINT_START's adaptive_mesh (None: no PRINT_START macro),
+     "z_mode": KILN_Z_MODE's mode (mesh, auto, stock or none; None on a
+               Kiln without it),
+     "timelapse": None (no timelapse plugin: Moonraker has no
+                  /machine/timelapse) or {"enabled": the timelapse
+                  "enabled" setting, "mode": "layermacro" or "hyperlapse"}}.
+    The timelapse plugin is found by its Moonraker settings, not by the
+    TIMELAPSE_TAKE_FRAME macro: Kiln's zmod-compat defines an empty one."""
+    base = url.rstrip("/")
+    st = get(base + "/printer/objects/query?gcode_macro%20PRINT_START"
+             "&gcode_macro%20KILN_Z_MODE", timeout)["status"]
+    ps = st.get("gcode_macro PRINT_START")
+    extras = {"mesh": None, "adaptive": None, "z_mode": None,
+              "timelapse": None}
+    if ps:
+        extras["mesh"] = int(ps.get("mesh_every_print", 1) or 0)
+        extras["adaptive"] = int(ps.get("adaptive_mesh", 1) or 0)
+    mode = str((st.get("gcode_macro KILN_Z_MODE") or {}).get("mode")
+               or "").lower()
+    if mode in Z_MODES:
+        extras["z_mode"] = mode
+    try:
+        tl = get(base + "/machine/timelapse/settings", timeout)
+    except Exception as e:
+        if permission_denied(e):
+            raise
+        tl = None		# no timelapse plugin
+    if isinstance(tl, dict):
+        extras["timelapse"] = {
+            "enabled": bool(tl.get("enabled")),
+            "mode": str(tl.get("mode") or "layermacro").lower()}
+    return extras
+
+
+# KILN_Z_MODE (Kiln OS): what PRINT_START does about Z when the file has no
+# LEVEL=. Only mesh meshes; LEVEL=1 meshes and LEVEL=0 probes the centre
+# whatever the mode, so the box writes LEVEL= only to differ from it.
+Z_MODES = ("mesh", "auto", "stock", "none")
+START_LINE = re.compile(r"^\s*PRINT_START\b", re.I)
+FRAME_LINE = re.compile(r"^\s*TIMELAPSE_TAKE_FRAME\b", re.I)
+
+
+def file_options(lines):
+    """(LEVEL= on the PRINT_START line: 0/1, None if not set, or "none"
+    when the file has no PRINT_START line; the file takes timelapse
+    frames; ADAPTIVE= on that line: 0/1, None if not set or no line)."""
+    level, adaptive = "none", None
+    for line in lines:
+        if START_LINE.match(line):
+            code = line.split(";", 1)[0]
+            m = re.search(r"\bLEVEL=(\d)", code, re.I)
+            level = int(m.group(1)) if m else None
+            m = re.search(r"\bADAPTIVE=(\d)", code, re.I)
+            adaptive = int(m.group(1)) if m else None
+            break
+    return level, any(FRAME_LINE.match(x) for x in lines), adaptive
+
+
+def set_param(code, name, value):
+    """code with NAME=value set (replaced, or added at the end); value ""
+    takes NAME= out."""
+    pat = r"\b" + name + r"=\S*"
+    if value == "":
+        return re.sub(r"\s*" + pat, "", code, flags=re.I)
+    if re.search(pat, code, re.I):
+        return re.sub(pat, f"{name}={value}", code, flags=re.I)
+    return code.rstrip() + f" {name}={value}"
+
+
+def chosen_options(opts, offered):
+    """What the review window's answer writes: (level, adaptive,
+    timelapse, notes) for apply_options. offered: the options the window
+    showed, each with its starting "value" and the printer's default.
+
+    A box left as it started leaves the file as it is. A changed box
+    writes LEVEL= / ADAPTIVE=, unless the choice is what the printer does
+    anyway: then the file's own LEVEL= / ADAPTIVE= comes out (so on Kiln,
+    KILN_Z_MODE decides)."""
+    def pick(key, value):
+        o = offered[key]
+        if value is None or value == int(bool(o["value"])):
+            return None
+        if o.get("printer") is not None and value == int(bool(o["printer"])):
+            return ""
+        return value
+    level = adaptive = timelapse = None
+    notes = []
+    mesh = None
+    if "level" in offered and "level" in opts:
+        mesh = int(bool(opts["level"]))
+        level = pick("level", mesh)
+    elif "level" in offered:
+        mesh = int(bool(offered["level"]["value"]))
+    if mesh and "adaptive" in offered and "adaptive" in opts:
+        adaptive = pick("adaptive", int(bool(opts["adaptive"])))
+    if "timelapse" in offered and "timelapse" in opts:
+        # Only a changed box: the file's own frame lines stay otherwise
+        if bool(opts["timelapse"]) != bool(offered["timelapse"]["value"]):
+            timelapse = bool(opts["timelapse"])
+    if "level" in opts and "level" in offered:
+        mode = offered["level"].get("mode")
+        if not mesh:
+            text = "off"
+        elif "adaptive" in opts and "adaptive" in offered:
+            text = "adaptive" if opts["adaptive"] else "full bed"
+        else:
+            text = "on"
+        notes.append("bed mesh " + text
+                     + (f" (Z mode {mode})" if mode and level in ("", None)
+                        else ""))
+    if timelapse is not None:
+        notes.append(f"timelapse {'on' if timelapse else 'off'}")
+    return level, adaptive, timelapse, notes
+
+
+def apply_options(lines, level=None, timelapse=None, adaptive=None):
+    """Set LEVEL= on the PRINT_START line (level 0/1; None leaves it) and
+    ADAPTIVE= (adaptive 1/0: print area / whole bed; None leaves it), add
+    TIMELAPSE_TAKE_FRAME at every layer change or remove it (timelapse
+    True/False; None leaves it). Returns the new lines."""
+    out, frames = [], any(FRAME_LINE.match(x) for x in lines)
+    done = level is None and adaptive is None
+    for line in lines:
+        if timelapse is False and FRAME_LINE.match(line):
+            continue
+        if not done and START_LINE.match(line):
+            done = True
+            code, sep, comment = line.rstrip("\r\n").partition(";")
+            if level is not None:
+                code = set_param(code, "LEVEL", level)
+            if adaptive is not None:
+                code = set_param(code, "ADAPTIVE", adaptive)
+            line = code.rstrip() + (" " + sep + comment if sep else "") + "\n"
+        out.append(line)
+        if timelapse and not frames and line.startswith(";LAYER_CHANGE"):
+            out.append("TIMELAPSE_TAKE_FRAME\n")
+    return out
+
+
 def hexcol(col):
     return "#%02X%02X%02X" % col if col else ""
 
@@ -673,6 +815,7 @@ def review_job(title, tools, filaments, details, state):
         "multi": bool(afc["multi"]) if afc is not None else False,
         "known": sorted(current) if afc is not None else None,
         "filaments": [], "lanes": [], "fit": {}, "picks": {},
+        "options": state.get("options") or {},
     }
     for s in ids:
         stype, scol = slots.get(s, ("", None))
@@ -726,10 +869,14 @@ transparent 3px 6px)}
 select{flex:1;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid
 var(--line);background:var(--bg);color:var(--fg);font:inherit}
 .note{grid-column:1/-1;font-size:12px;color:var(--warn)}
-.note.bad{color:var(--bad)}.note:empty{display:none}
+.note.bad{color:var(--bad)}.note:empty{display:none}.sub.alert{color:var(--bad);font-weight:700}
 footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
 #status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
 white-space:pre-line}#status.bad{color:var(--bad)}
+.opts{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:10px}
+.opts:empty{display:none}
+.opt{display:flex;gap:6px;align-items:flex-start;cursor:pointer}
+.opt .sub{display:block}.opt select{flex:none;padding:3px 6px}
 .buttons{display:flex;gap:8px;flex-wrap:wrap}
 .off{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--dim);
 margin-bottom:10px;cursor:pointer}
@@ -741,7 +888,7 @@ color:#fff;margin-left:auto}button:disabled{opacity:.5;cursor:default}
 <header><img id="thumb" alt="" hidden><div><h1 id="title"></h1>
 <div class="facts" id="facts"></div></div></header>
 <main id="rows"></main>
-<footer>
+<footer><div class="opts" id="opts"></div>
 <div id="status">Reading the printer...</div>
 <label class="off"><input type="checkbox" id="off"> Don't show this window
 again (map automatically; turn it back on in the plugin's Config)</label>
@@ -751,7 +898,7 @@ again (map automatically; turn it back on in the plugin's Config)</label>
 </button><button id="apply" class="primary" disabled>Continue</button></div>
 </footer>
 <script>
-let job=null,sel={},busy=true;
+let job=null,sel={},opt={},busy=true;
 const $=id=>document.getElementById(id);
 function post(m){window.orca.postMessage(m);}
 function el(tag,cls,text){const e=document.createElement(tag);
@@ -797,20 +944,45 @@ function render(){
    else if(fit[0]===2)w.push('Lane material not set');
    if(fit[1])w.push('Colour differs');note.textContent=w.join(' · ');}
   row.append(tool,pick,note);rows.append(row);}
+ const box=$('opts');box.replaceChildren();
+ const o=job.options||{};
+ function check(key,text,sub,alert){const l=el('label','opt'),c=el('input');
+  c.type='checkbox';c.checked=!!opt[key];c.disabled=busy;
+  c.onchange=()=>{opt[key]=c.checked;render();};
+  const t=el('span',null,text);t.append(el('span',alert?'sub alert':'sub',sub));
+  l.append(c,t);box.append(l);}
+ if(o.level)check('level','Bed mesh before printing',o.level.mode?
+  'Printer\u2019s Z mode: '+o.level.mode+(o.level.printer?'':' (no mesh)'):
+  o.level.printer==null?'':'Printer default: '+(o.level.printer?'on':'off'));
+ if(o.level&&o.adaptive){const l=el('label','opt'),s=el('select');
+  for(const [v,t] of [['0','Full bed'],['1','Adaptive (print area)']]){
+   const e=el('option',null,t);e.value=v;s.append(e);}
+  s.value=opt.adaptive?'1':'0';s.disabled=busy||!opt.level;
+  s.onchange=()=>{opt.adaptive=s.value==='1';render();};
+  const t=el('span',null,'Mesh area');t.append(el('span','sub',
+   o.adaptive.printer==null?'':'Printer default: '+
+   (o.adaptive.printer?'adaptive':'full bed')));
+  l.append(t,s);box.append(l);}
+ if(o.timelapse){const hl=o.timelapse.mode==='hyperlapse';
+  check('timelapse','Timelapse',hl?'Hyperlapse mode: the printer takes '+
+  'frames on a timer and ignores these layer frames':
+  opt.timelapse&&!o.timelapse.enabled?
+  'Off in the printer\u2019s timelapse settings: turn it on there once':
+  'A frame at every layer',hl||(opt.timelapse&&!o.timelapse.enabled));}
  $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
  if(!busy)$('status').textContent=ok?'Check the lanes, then Continue.':
  'Fix the marked tools first.';
 }
 window.orca.onMessage(m=>{
  if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);
-  busy=false;
+  opt={};for(const k in (job.options||{}))opt[k]=job.options[k].value;busy=false;
   $('status').className='';render();}
  else if(m.kind==='error'){busy=false;render();$('status').textContent=m.text;
   $('status').className='bad';}
 });
 $('apply').onclick=()=>{busy=true;render();$('status').textContent='Writing the map...';
- post({action:'apply',selection:sel,review_off:$('off').checked});};
-$('skip').onclick=()=>{busy=true;render();post({action:'skip',review_off:$('off').checked});};
+ post({action:'apply',selection:sel,options:opt,review_off:$('off').checked});};
+$('skip').onclick=()=>{busy=true;render();post({action:'skip',options:opt,review_off:$('off').checked});};
 $('cancel').onclick=()=>post({action:'cancel'});
 $('refresh').onclick=()=>{busy=true;render();$('status').textContent='Reading the printer...';
  post({action:'refresh'});};
@@ -823,17 +995,21 @@ def window_height(job, cap=900):
     """Review window height (DIPs) that shows every tool row and the
     footer without scrolling, up to cap; the window can't be resized from
     the plugin once open. Title bar + header ~180, footer ~190, a tool row
-    with its note ~96."""
-    return min(cap, 370 + 96 * len(job["filaments"]))
+    with its note ~96, each line of print options ~52 (the mesh boxes take
+    one, timelapse wraps to a second)."""
+    opts = job.get("options") or {}
+    lines = (1 if "level" in opts else 0) + (1 if "timelapse" in opts else 0)
+    return min(cap, 370 + 96 * len(job["filaments"]) + 52 * lines)
 
 
 def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                   save=None, first=300., reopen=(10., 20., 40.)):
     """Show the review window; returns ("apply", {"selection": {tool:
-    lane id}}), ("skip", {"selection": None}), ("cancel", reason) or
-    ("auto", reason) when the window can't be shown (the caller maps
-    without it, so the export still goes out). Runs on the plugin's worker
-    thread: the window's callbacks only queue messages.
+    lane id}, "options": {...}}), ("skip", {"selection": None, "options":
+    {...}}), ("cancel", reason) or ("auto", reason) when the window can't
+    be shown (the caller maps without it, so the export still goes out).
+    Runs on the plugin's worker thread: the window's callbacks only queue
+    messages.
     save(changes): stores plugin settings on Continue or Skip: review off
     when "don't show again" is ticked.
     OrcaSlicer's docs warn that orca.host.ui can deadlock from a slicing
@@ -912,6 +1088,8 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                 sel = m.get("selection")
                 if action == "apply" and not isinstance(sel, dict):
                     continue
+                opts = m.get("options")
+                opts = opts if isinstance(opts, dict) else {}
                 changes = {}
                 if m.get("review_off"):
                     changes["review"] = "off"
@@ -921,7 +1099,7 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                     except Exception:
                         pass	# the file still goes out
                 return action, {"selection": sel if action == "apply"
-                                else None}
+                                else None, "options": opts}
     finally:
         win.close()
         # The window goes away later on the GUI thread; don't wait long.
@@ -931,12 +1109,13 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
 
 
 def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
-            count_query=None):
+            extras_query=None, count_query=None):
     """Edit the G-code at path. Returns (ok, message).
     review(job, refresh) -> see review_dialog: lets the user check or
-    change the picks first."""
+    change the picks, the bed mesh and timelapse first."""
     query = query or query_printer
     afc_query = afc_query or query_afc
+    extras_query = extras_query or query_extras
     count_query = count_query or query_count
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = strip_previous(f.readlines())
@@ -964,6 +1143,37 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
             state.update(afc=None, slots=slots, present=present, count=count)
         else:
             state.update(afc=afc, count=count_query(url, timeout))
+        if review is not None:
+            # Bed mesh / timelapse boxes: only what both file and printer
+            # support; a failed query just leaves the boxes out.
+            try:
+                extras = extras_query(url, timeout)
+            except Exception:
+                extras = {"mesh": None, "adaptive": None, "z_mode": None,
+                          "timelapse": None}
+            level, frames, adaptive = file_options(lines)
+            options = {}
+            if level != "none":
+                # What PRINT_START does without LEVEL=: KILN_Z_MODE's mode
+                # (only mesh meshes), else mesh_every_print
+                mode = extras.get("z_mode")
+                printer = (int(mode == "mesh") if mode is not None
+                           else extras["mesh"])
+                default = level if level is not None else printer
+                options["level"] = {
+                    "value": bool(1 if default is None else default),
+                    "printer": printer, "mode": mode}
+                if extras.get("adaptive") is not None or adaptive is not None:
+                    default = (adaptive if adaptive is not None
+                               else extras.get("adaptive"))
+                    options["adaptive"] = {
+                        "value": bool(default),
+                        "printer": extras.get("adaptive")}
+            if extras["timelapse"] is not None:
+                # Starts from the file's own frame lines
+                options["timelapse"] = dict(extras["timelapse"],
+                                            value=bool(frames))
+            state["options"] = options
     try:
         request_host_access(url)
         read_printer()
@@ -998,7 +1208,7 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                          parse_color(colors[t]) if t < len(colors) else None)
                      for t in tools}
     moved = ", ".join(f"T{a}->T{b}" for a, b in sorted(renamed.items()))
-    chosen, shown_note = None, None
+    chosen, shown_note, notes = None, None, []
     if review is not None:
         details = gcode_details(lines)
         title = os.path.basename(getattr(ctx, "output_name", "") or path)
@@ -1017,12 +1227,25 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
             shown_note = answer
         elif action not in ("apply", "skip"):
             return False, answer or "cancelled in the review window"
+        opts = {}
+        if action in ("apply", "skip"):
+            opts = answer.get("options") or {}
+        level, adaptive, timelapse, notes = chosen_options(
+            opts, state.get("options") or {})
+        before = lines
+        lines = apply_options(lines, level, timelapse, adaptive)
+        if moved:
+            notes.insert(0, "tools renumbered " + moved)
         if action == "skip":
-            if moved:
+            # Written only when something changed (renumbered tools or a
+            # changed box), as without print options
+            if not moved and lines == before:
+                notes = []
+            if notes:
                 with open(path, "w", encoding="utf-8") as f:
                     f.writelines(lines)
             return True, "mapping skipped in the review window" + (
-                "; tools renumbered " + moved if moved else ", file unchanged")
+                "; " + ", ".join(notes) if notes else ", file unchanged")
         if action == "apply":
             conv = str if state["afc"] is not None else int
             chosen = {}
@@ -1065,7 +1288,9 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
     else:
         maps = ", ".join(f"T{t}->slot {picks[t][0]}" for t in tools
                          if t in picks) or "no tool mapped"
-    if moved:
+    if notes:
+        maps += "; " + ", ".join(notes)
+    elif moved:
         maps += "; tools renumbered " + moved
     if shown_note:
         maps += f"; {shown_note}, mapped without it"

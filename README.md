@@ -98,6 +98,36 @@ differs. Change any lane in its list; empty lanes can't be picked.
 - **Don't show this window again**, ticked when you Continue or Skip, sets
   `review` back to `off` (turn it on again in the plugin's Config).
 
+These set print options for this file only (with Continue and with
+Skip mapping; Skip mapping with every box left as it started leaves the
+file unchanged):
+
+- **Bed mesh before printing**: whether the printer meshes the bed for
+  this print. It starts as the file's own `LEVEL=`, else what the printer
+  does anyway: its Z mode (`KILN_Z_MODE`; only `mesh` meshes), or
+  `mesh_every_print` on a Kiln without Z modes. The plugin writes `LEVEL=1`
+  or `LEVEL=0` on the file's `PRINT_START` line only when your choice
+  differs from that; a choice equal to it takes the file's `LEVEL=` out, so
+  the Z mode decides (`LEVEL=0` would probe the bed centre, even in mode
+  `none`). Left as it starts, the box changes nothing. Shown only when the
+  file starts with `PRINT_START` (the Kiln profiles do).
+- **Mesh area** (next to the bed mesh box, used only while it is
+  ticked): **Full bed** or **Adaptive (print area)**. It starts as the
+  file's own `ADAPTIVE=`, else the printer's `adaptive_mesh`; `ADAPTIVE=0`
+  or `ADAPTIVE=1` is written only to differ from `adaptive_mesh`. With the
+  bed mesh off, `ADAPTIVE=` is left as it is. Adaptive needs the slicer's
+  object labels (Orca: Label objects); without them the printer probes the
+  whole bed.
+- **Timelapse** (printers with the timelapse plugin, found by Moonraker's
+  `/machine/timelapse/settings`): ticked, it adds `TIMELAPSE_TAKE_FRAME` at
+  every layer change; unticked, it removes the file's frame lines. It
+  starts as the file is (ticked when the file has frame lines), and left
+  as it starts it changes nothing. Frames are only taken while timelapse is
+  enabled in the printer's timelapse settings (Fluidd's Timelapse tab); the
+  window says when it is off. Turn it on there once: a print without frame
+  lines then makes no video. In `hyperlapse` mode the printer takes frames
+  on a timer and ignores layer frames; the window says so.
+
 The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
 older one the plugin maps without asking. If the window can't open, or hasn't
 shown after 5 minutes (it waits while OrcaSlicer's own export warnings are
