@@ -5,7 +5,7 @@
 # name = "Kiln IFS Tool Map"
 # description = "Kiln OS (Flashforge AD5X): sends each tool to the IFS slot (or AFC lane) that holds its filament, by material and colour."
 # author = "Kiln OS"
-# version = "0.2.0"
+# version = "1.2.0"
 # type = "slicing-pipeline"
 # ///
 """Kiln IFS Tool Map: an OrcaSlicer slicing-pipeline plugin for printers on
