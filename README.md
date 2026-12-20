@@ -170,6 +170,19 @@ a Kiln printer so only one of them maps.
 | `review` | `"off"` | `on`: show the [review window](#review-window) before the file is written, to check or change each tool's lane. `off`: map without asking. |
 | `use_afc` | `"auto"` | `auto`: map to AFC's lanes when the printer runs AFC (see [Printers with AFC](#printers-with-afc)). `never`: always map to the IFS slots. |
 
+The settings are a JSON object, e.g. `{"printer_url": "http://<printer-ip>",
+"use_afc": "never"}`. OrcaSlicer 2.5 keeps them in two places: the global
+**Plugins > Kiln IFS Tool Map > Config**, and the process preset's own
+**Others > Plugin Configuration** (Configure). When the process preset has
+its own, that one is used and the global Config is not. A key the plugin
+doesn't know (`use-afc`), a value it doesn't know (`nevr`) or a Config
+that isn't a JSON object stops the export with a message naming it, rather
+than mapping with the defaults. Upper case and spaces around a value don't
+matter; `true`/`false` work for `review` and `use_afc`.
+
+The map in the file starts with the settings it was made with, e.g.
+`; kiln-orca: use_afc auto, no AFC on the printer, review off`.
+
 ## Related: filament sync
 
 Kiln OS also publishes the slots in Moonraker's `lane_data`. OrcaSlicer's
@@ -177,6 +190,13 @@ Moonraker printer agent reads it to fill the filament list (Preferences >
 Developer > "Use printer agents instead of print hosts"). If your project's
 filaments already come from the printer in slot order, the default map is
 right, and this plugin only confirms it.
+
+This plugin doesn't fill OrcaSlicer's filament list; `use_afc` only picks
+whether the file is mapped to AFC lanes or IFS slots. With AFC on the
+printer, AFC writes `lane_data` (one record per tool, `T0`..) and Kiln OS
+leaves it to AFC. AFC's records have no `filament_id` unless a lane has one
+(Spoolman's `orca_filament_id`, or `SET_FILAMENT_INFO LANE=lane1 FILAMENT_ID=PKLNPLA`), so OrcaSlicer picks a
+system filament profile by material for them, not Kiln's AD5X profiles.
 
 ## Development
 

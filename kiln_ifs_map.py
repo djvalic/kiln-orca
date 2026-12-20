@@ -50,6 +50,9 @@ Config (Plugins > Kiln IFS Tool Map > Config):
                 "never": always map to the IFS slots
   review        "on": show a window with the picks before the file is
                 written, to change a lane by hand; "off": map silently
+A process preset's own Plugin Configuration replaces this Config. A
+setting the plugin can't use (unknown key or value, not a JSON object)
+stops the export with a message instead of mapping with the defaults.
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
@@ -82,6 +85,92 @@ DEFAULTS = {
     "use_afc": "auto",
     "review": "off",
 }
+# The settings with a fixed set of values: value -> what it means (the
+# first word is the one the docs use; the others are taken as the same).
+CHOICES = {
+    "on_mismatch": {"error": "error", "keep": "keep"},
+    "if_offline": {"skip": "skip", "error": "error"},
+    "use_afc": {"auto": "auto", "never": "never", "off": "never",
+                "no": "never", "false": "never", "on": "auto",
+                "yes": "auto", "true": "auto"},
+    "review": {"on": "on", "off": "off", "true": "on", "false": "off",
+               "yes": "on", "no": "off", "1": "on", "0": "off"},
+}
+# Where the settings are edited (OrcaSlicer 2.5): the global Config, which a
+# process preset's own "Plugin Configuration" replaces when it has one.
+CONFIG_HELP = ("fix it in Plugins > Kiln IFS Tool Map > Config, or in the "
+               "process preset's Others > Plugin Configuration if it has its "
+               "own")
+
+
+def read_config(text):
+    """(settings, problems) from the plugin's stored config: OrcaSlicer's
+    get_config(), a JSON object as text ("{}" when never saved).
+    settings: DEFAULTS with the stored values, written the way the code
+    compares them ("Never " -> "never"). problems: what is wrong with the
+    stored config, in words; a wrong value or key is left at its default
+    and named there, so the caller can say so instead of mapping with
+    settings the user didn't choose."""
+    cfg, problems = dict(DEFAULTS), []
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return cfg, problems
+    try:
+        stored = json.loads(text) if isinstance(text, (str, bytes)) else text
+    except ValueError as e:
+        return cfg, [f"the Config is not valid JSON ({e})"]
+    if stored is None:
+        return cfg, problems
+    if not isinstance(stored, dict):
+        return cfg, [f"the Config is a JSON {type(stored).__name__}, not an "
+                     'object like {"use_afc": "never"}']
+    for key, value in stored.items():
+        if key not in DEFAULTS:
+            near = [k for k in DEFAULTS
+                    if re.sub(r"[^a-z]", "", str(key).lower())
+                    == k.replace("_", "")]
+            problems.append(f'unknown setting "{key}"'
+                            + (f' (did you mean "{near[0]}"?)' if near
+                               else ""))
+            continue
+        if key in CHOICES:
+            word = (str(value).strip().lower() if not isinstance(value, bool)
+                    else str(value).lower())
+            if word not in CHOICES[key]:
+                allowed = " or ".join(f'"{w}"' for w in
+                                      dict.fromkeys(CHOICES[key].values()))
+                problems.append(f'{key} is "{value}", not {allowed}')
+                continue
+            cfg[key] = CHOICES[key][word]
+        elif key == "timeout":
+            try:
+                t = float(value)
+            except (TypeError, ValueError):
+                t = 0
+            if isinstance(value, bool) or not t > 0:
+                problems.append(f'timeout is "{value}", not a number of '
+                                "seconds")
+                continue
+            cfg[key] = t
+        elif key == "printer_url":
+            if value is not None and not isinstance(value, str):
+                problems.append(f'printer_url is {value!r}, not text like '
+                                '"http://<printer-ip>"')
+                continue
+            cfg[key] = value or ""
+    return cfg, problems
+
+
+def stored_config(text):
+    """The stored config as a dict, without the defaults filled in ({}
+    when it isn't a JSON object): what a save should start from, so the
+    defaults are not written into the user's config."""
+    try:
+        stored = json.loads(text) if text else {}
+    except (TypeError, ValueError):
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
 # OrcaSlicer filament_type -> IFS family (Kiln OS slot types: PLA, PLA-CF,
 # SILK, TPU, ABS, PETG, PETG-CF, or what the user typed)
 # Redmean distance above which two colours count as different (red vs
@@ -1132,11 +1221,13 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
         return (cfg.get("if_offline") != "error",
                 "no printer_url set (plugin config), file unchanged")
     timeout = float(cfg.get("timeout") or 3)
+    use_afc = CHOICES["use_afc"].get(
+        str(cfg.get("use_afc", "auto")).strip().lower(), "auto")
     state = {}
 
     def read_printer():
         afc = None
-        if cfg.get("use_afc", "auto") != "never":
+        if use_afc == "auto":
             afc = afc_query(url, timeout)
         if afc is None:
             slots, present, count = query(url, timeout)
@@ -1267,6 +1358,12 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                                          state["count"])
         label = "IFS slots"
         header = f"{MARK} start (tool map from {url})\n"
+    # Which settings made this map, so a file shows why it went to AFC
+    # lanes or IFS slots
+    out.insert(0, f"{MARK}: use_afc {use_afc}"
+                  + (", no AFC on the printer"
+                     if use_afc == "auto" and afc is None else "")
+                  + f", review {'on' if review is not None else 'off'}\n")
     if problems and (chosen is not None
                      or cfg.get("on_mismatch", "error") == "error"):
         return False, (f"{label} don't match the file: "
@@ -1308,12 +1405,12 @@ if orca is not None:
             return dict(DEFAULTS)
 
         def _config(self):
-            cfg = dict(DEFAULTS)
+            """(settings, problems): see read_config. A get_config() that
+            raises counts as a problem too, not as the defaults."""
             try:
-                cfg.update(json.loads(self.get_config()) or {})
-            except (TypeError, ValueError):
-                pass
-            return cfg
+                return read_config(self.get_config())
+            except Exception as e:
+                return dict(DEFAULTS), [f"the Config could not be read ({e})"]
 
         def _review(self, cfg, ctx):
             """The review window, when it is on and this OrcaSlicer has
@@ -1331,7 +1428,10 @@ if orca is not None:
                 except Exception:
                     return False
             def save(changes):
-                self.save_config(json.dumps(dict(cfg, **changes)))
+                # Only what is stored plus the change: writing every
+                # setting would pin today's defaults into the user's Config
+                self.save_config(json.dumps(dict(
+                    stored_config(self.get_config()), **changes)))
             return lambda job, refresh: review_dialog(
                 ui, job, refresh, cancelled, save=save)
 
@@ -1340,7 +1440,14 @@ if orca is not None:
                 return orca.ExecutionResult.success()
             if not ctx.gcode_path:
                 return orca.ExecutionResult.success("no G-code file")
-            cfg = self._config()
+            cfg, problems = self._config()
+            if problems:
+                # Mapping with settings the user didn't choose (e.g. AFC
+                # lanes after "use_afc": "never") is worse than stopping
+                return orca.ExecutionResult.failure(
+                    orca.PluginResult.RecoverableError,
+                    "Kiln IFS: the plugin's settings were not used: "
+                    + "; ".join(problems) + f" ({CONFIG_HELP})")
             ok, msg = process(ctx.gcode_path, cfg, ctx,
                               review=self._review(cfg, ctx))
             if not ok:

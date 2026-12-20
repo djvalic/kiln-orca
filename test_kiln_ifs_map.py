@@ -718,6 +718,63 @@ check("review raising: mapped as with review off",
       ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out and "deadlock guard" in msg,
       msg)
 
+# --- the stored Config (OrcaSlicer's get_config()) -------------------------
+cfg, probs = k.read_config('{}')
+check("config: {} -> defaults, no problem", cfg == k.DEFAULTS and not probs)
+cfg, probs = k.read_config("")
+check("config: empty -> defaults, no problem", cfg == k.DEFAULTS and not probs)
+cfg, probs = k.read_config('{"use_afc": " Never ", "review": "ON", '
+                           '"printer_url": "http://p", "timeout": "5"}')
+check("config: values written the way the code compares them",
+      not probs and cfg["use_afc"] == "never" and cfg["review"] == "on"
+      and cfg["timeout"] == 5 and cfg["printer_url"] == "http://p",
+      (cfg, probs))
+cfg, probs = k.read_config('{"use_afc": false, "review": true}')
+check("config: true/false for the on/off settings",
+      not probs and cfg["use_afc"] == "never" and cfg["review"] == "on",
+      (cfg, probs))
+cfg, probs = k.read_config('{"use_afc": "never",}')
+check("config: invalid JSON is a problem, not the defaults",
+      len(probs) == 1 and "not valid JSON" in probs[0], probs)
+cfg, probs = k.read_config('"use_afc: never"')
+check("config: a JSON string is a problem",
+      len(probs) == 1 and "JSON str, not an object" in probs[0], probs)
+cfg, probs = k.read_config('[["use_afc", "never"]]')
+check("config: a JSON list is a problem (dict.update would take it)",
+      len(probs) == 1 and "JSON list" in probs[0] and cfg == k.DEFAULTS,
+      (cfg, probs))
+cfg, probs = k.read_config('{"use-afc": "never", "useAFC": "never", '
+                           '"colour": 1}')
+check("config: unknown keys named, with the near one",
+      len(probs) == 3 and 'did you mean "use_afc"' in probs[0]
+      and 'did you mean "use_afc"' in probs[1]
+      and probs[2] == 'unknown setting "colour"'
+      and cfg["use_afc"] == "auto", probs)
+cfg, probs = k.read_config('{"use_afc": "nope", "on_mismatch": "skip", '
+                           '"timeout": 0, "printer_url": 5}')
+check("config: wrong values named, left at the default",
+      len(probs) == 4 and 'use_afc is "nope", not "auto" or "never"' in probs
+      and 'on_mismatch is "skip", not "error" or "keep"' in probs
+      and cfg == k.DEFAULTS, probs)
+check("stored config: only what is stored",
+      k.stored_config('{"review": "on"}') == {"review": "on"}
+      and k.stored_config("[1]") == {} and k.stored_config("{x") == {}
+      and k.stored_config("") == {})
+
+# use_afc in the file: which settings made the map
+ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "never"},
+                   afc={"lanes": ["lane1"]})
+check("settings line: use_afc never",
+      ok and "; kiln-orca: use_afc never, review off\n" in out, out)
+ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "Never"},
+                   afc={"lanes": ["lane1"]})
+check("use_afc Never (any case) still means never",
+      ok and "SET_MAP" not in out and "use_afc never" in out, out)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"})
+check("settings line: auto without AFC says so",
+      ok and "; kiln-orca: use_afc auto, no AFC on the printer, review off\n"
+      in out, out)
+
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)
 import types  # noqa: E402
@@ -781,6 +838,52 @@ check("orca: review on opens the window and writes its picks",
 check("orca: \"don't show again\" saves review off, keeps the rest",
       len(saved) == 1 and json.loads(saved[0])["review"] == "off"
       and json.loads(saved[0])["printer_url"] == "http://p", saved)
+# "don't show again" saves only the stored settings plus review off: no
+# defaults pinned into the Config (they would win over a later default)
+with open(p, "w") as f:
+    f.write(GCODE)
+orca.host.ui = FakeUI(
+    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"},
+                           "review_off": True}])
+saved.clear()
+r5 = cap.execute(ctx)
+check("orca: \"don't show again\" writes no defaults",
+      r5.status == "Success" and len(saved) == 1
+      and json.loads(saved[0]) == {"printer_url": "http://p", "review": "off"},
+      saved)
+# a Config the plugin can't use stops the export, file unchanged
+for text, want in (('{"printer_url": "http://p", "use_afc": "never",}',
+                    "not valid JSON"),
+                   ('{"printer_url": "http://p", "use-afc": "never"}',
+                    'unknown setting "use-afc" (did you mean "use_afc"?)'),
+                   ('{"printer_url": "http://p", "use_afc": "nevr"}',
+                    'use_afc is "nevr"')):
+    with open(p, "w") as f:
+        f.write(GCODE)
+    cap.get_config = lambda text=text: text
+    r = cap.execute(ctx)
+    check(f"orca: bad Config stops the export ({want})",
+          r.status == "RecoverableError" and want in r.message
+          and "settings were not used" in r.message
+          and "Plugin Configuration" in r.message
+          and open(p).read() == GCODE, r.message)
+def raises():
+    raise RuntimeError("no preset")
+cap.get_config = raises
+r = cap.execute(ctx)
+check("orca: get_config() raising stops the export",
+      r.status == "RecoverableError" and "could not be read (no preset)"
+      in r.message, r.message)
+# "use_afc": "never" in the Config: AFC is not asked even when it is there
+with open(p, "w") as f:
+    f.write(GCODE)
+asked = []
+kp.query_afc = lambda url, timeout: asked.append(url)
+cap.get_config = lambda: '{"printer_url": "http://p", "use_afc": "never"}'
+r = cap.execute(ctx)
+check("orca: use_afc never from the Config skips AFC",
+      r.status == "Success" and not asked and "use_afc never" in open(p).read(),
+      r.message)
 os.unlink(p)
 del sys.modules["orca"]
 kp.query_printer, kp.query_afc = real_query, real_afc
