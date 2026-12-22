@@ -53,6 +53,9 @@ def machine(n):
         "printer_technology": "FFF",
         "nozzle_diameter": [n],
         "gcode_flavor": "klipper",
+        # OrcaSlicer's Device tab and filament sync talk to Moonraker; without
+        # this it uses its "Orca" agent, which asks for an access code
+        "printer_agent": "moonraker",
         "printable_area": ["0x0", "220x0", "220x220", "0x220"],
         "printable_height": "220",
         "extruder_clearance_radius": "58",
