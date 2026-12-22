@@ -1,15 +1,18 @@
 # Kiln OS profiles for OrcaSlicer (Flashforge AD5X)
 
 Printer, process and filament profiles for an AD5X running
-[Kiln OS](https://github.com/djvalic/kiln-os), made for **OrcaSlicer 2.5**.
+[Kiln OS](https://github.com/kilnos-labs/kiln-os), made for **OrcaSlicer 2.5**.
 
 ## Import
 
 Download `kiln-ad5x-orcaslicer-profiles.zip` from the
-[latest release](https://github.com/djvalic/kiln-orca/releases/latest) (or the
+[latest release](https://github.com/kilnos-labs/kiln-orca/releases/latest) (or the
 JSON files below), then in OrcaSlicer: **File > Import > Import Configs...**
 and pick the zip. Then choose the printer for your nozzle, for example
 **AD5X 0.4 nozzle (Kiln)**; its process and filament profiles appear with it.
+
+For OrcaSlicer's Device tab and filament sync, also set the Printer Agent to
+**Moonraker**: see [Related: filament sync](../README.md#related-filament-sync).
 
 Set the same nozzle on the printer: touch screen Settings > Nozzle Size (or
 `SET_NOZZLE_SIZE SIZE=0.6`).

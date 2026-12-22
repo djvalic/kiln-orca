@@ -1,7 +1,7 @@
 # Kiln IFS Tool Map (OrcaSlicer plugin)
 
 An [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) plugin for
-Flashforge AD5X printers running [Kiln OS](https://github.com/djvalic/kiln-os).
+Flashforge AD5X printers running [Kiln OS](https://github.com/kilnos-labs/kiln-os).
 When you export or upload a print, it looks at what is loaded in the IFS and
 sends each slicer tool to the slot that holds its filament. Nothing needs
 installing on the printer.
@@ -11,7 +11,7 @@ installing on the printer.
 Printer (every nozzle size), process and filament profiles for the AD5X on
 Kiln OS are in [`profiles/`](profiles/README.md): download
 `kiln-ad5x-orcaslicer-profiles.zip` from the
-[latest release](https://github.com/djvalic/kiln-orca/releases/latest) and
+[latest release](https://github.com/kilnos-labs/kiln-orca/releases/latest) and
 import it with File > Import > Import Configs.
 
 ## What it does
@@ -186,10 +186,21 @@ The map in the file starts with the settings it was made with, e.g.
 ## Related: filament sync
 
 Kiln OS also publishes the slots in Moonraker's `lane_data`. OrcaSlicer's
-Moonraker printer agent reads it to fill the filament list (Preferences >
-Developer > "Use printer agents instead of print hosts"). If your project's
+Moonraker printer agent reads it to fill the filament list. If your project's
 filaments already come from the printer in slot order, the default map is
 right, and this plugin only confirms it.
+
+The filament list and OrcaSlicer's own **Device** tab are part of OrcaSlicer
+2.5 and work without this plugin. To turn them on:
+
+1. **Preferences > Developer > Experimental Features**: turn on "Use printer
+   agents instead of print hosts".
+2. **Printer settings > Basic information > Advanced > Printer Agent**: pick
+   **Moonraker** (Advanced mode; not "Orca") and save the printer preset.
+3. Pick the printer in the Device tab.
+
+If OrcaSlicer asks for a printer access code, the Printer Agent isn't
+Moonraker yet: Kiln OS has no access code (that's Flashforge's own firmware).
 
 This plugin doesn't fill OrcaSlicer's filament list; `use_afc` only picks
 whether the file is mapped to AFC lanes or IFS slots. With AFC on the
