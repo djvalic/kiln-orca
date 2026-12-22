@@ -191,16 +191,23 @@ filaments already come from the printer in slot order, the default map is
 right, and this plugin only confirms it.
 
 The filament list and OrcaSlicer's own **Device** tab are part of OrcaSlicer
-2.5 and work without this plugin. To turn them on:
+2.5 and work without this plugin. First enter the printer's address in the
+printer's **Connection** window (the Wi-Fi icon next to "Printer"; it's hidden
+while the setting in step 1 is on). Then:
 
 1. **Preferences > Developer > Experimental Features**: turn on "Use printer
-   agents instead of print hosts".
+   agents instead of print hosts". The Device tab needs it; the filament sync
+   button works without it. Printing then goes through OrcaSlicer's own print
+   window instead of the upload window.
 2. **Printer settings > Basic information > Advanced > Printer Agent**: pick
    **Moonraker** (Advanced mode; not "Orca") and save the printer preset.
-3. Pick the printer in the Device tab.
+   Already done in the [Kiln OS profiles](profiles/README.md) newer than
+   v1.2.0; with v1.2.0 or older, or your own profile, do it by hand.
+3. Pick the printer in the Device tab, if it isn't picked already.
 
 If OrcaSlicer asks for a printer access code, the Printer Agent isn't
-Moonraker yet: Kiln OS has no access code (that's Flashforge's own firmware).
+Moonraker yet, or the address isn't in the Connection window: Kiln OS has no
+access code (that's Flashforge's own firmware).
 
 This plugin doesn't fill OrcaSlicer's filament list; `use_afc` only picks
 whether the file is mapped to AFC lanes or IFS slots. With AFC on the

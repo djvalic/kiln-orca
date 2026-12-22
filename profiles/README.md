@@ -11,8 +11,19 @@ JSON files below), then in OrcaSlicer: **File > Import > Import Configs...**
 and pick the zip. Then choose the printer for your nozzle, for example
 **AD5X 0.4 nozzle (Kiln)**; its process and filament profiles appear with it.
 
-For OrcaSlicer's Device tab and filament sync, also set the Printer Agent to
-**Moonraker**: see [Related: filament sync](../README.md#related-filament-sync).
+Then enter the printer's address: the Wi-Fi icon next to "Printer", Host Type
+**Octo/Klipper**. The Printer Agent is already **Moonraker**, so filament sync
+works. For OrcaSlicer's Device tab, also turn on "Use printer agents instead
+of print hosts" in Preferences: see
+[Related: filament sync](../README.md#related-filament-sync).
+
+**Already have these profiles?** Importing the zip again asks before it
+overwrites each profile. Yes replaces the whole profile: your own changes and
+the printer's address are gone. To get only the Printer Agent, don't import;
+set it by hand (Printer settings > Basic information > Advanced > Printer
+Agent: **Moonraker**) and save. If you do import again, restart OrcaSlicer
+before you enter the address: the selected printer keeps its old settings
+until then, and saving it would write them back.
 
 Set the same nozzle on the printer: touch screen Settings > Nozzle Size (or
 `SET_NOZZLE_SIZE SIZE=0.6`).
